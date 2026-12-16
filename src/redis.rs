@@ -84,7 +84,7 @@ impl QueueBackend for RedisBackend {
         });
         
         let payload = serde_json::to_string(&failed_job)
-            .map_err(|e| QueueError::SerializationError(e))?;
+            .map_err(QueueError::SerializationError)?;
         
         let _: () = conn.lpush(&failed_key, payload)
             .await

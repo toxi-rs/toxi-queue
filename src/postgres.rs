@@ -114,7 +114,7 @@ impl QueueBackend for PostgresBackend {
             let payload: serde_json::Value = row.try_get("payload")
                 .map_err(|e| QueueError::BackendError(e.to_string()))?;
             let mut job: JobWrapper = serde_json::from_value(payload)
-                .map_err(|e| QueueError::SerializationError(e))?;
+                .map_err(QueueError::SerializationError)?;
             job.status = crate::job::JobStatus::Running;
             job.attempts += 1;
             Ok(Some(job))
@@ -231,7 +231,7 @@ impl QueueBackend for PostgresBackend {
             let payload: serde_json::Value = row.try_get("payload")
                 .map_err(|e| QueueError::BackendError(e.to_string()))?;
             let mut job: JobWrapper = serde_json::from_value(payload)
-                .map_err(|e| QueueError::SerializationError(e))?;
+                .map_err(QueueError::SerializationError)?;
 
             // Delete from DLQ
             sqlx::query(&format!(
