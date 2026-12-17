@@ -1,4 +1,4 @@
-# Changelog — `toxi-queue`
+# Changelog: `toxi-queue`
 
 Per-crate history extracted from the monolith changelog
 ([meshackbahati/toxi](https://github.com/meshackbahati/toxi/blob/main/CHANGELOG.md)),
