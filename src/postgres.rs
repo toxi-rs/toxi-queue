@@ -24,6 +24,10 @@ impl PostgresBackend {
         Ok(backend)
     }
 
+    fn ready_index_name(&self) -> String {
+        format!("{}_ready_idx", self.table_name.replace('.', "_"))
+    }
+
     async fn init_tables(&self) -> Result<()> {
         // Create main queue table
         sqlx::query(&format!(
@@ -38,6 +42,21 @@ impl PostgresBackend {
                 updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
                 status VARCHAR(20) DEFAULT 'pending'
             )"#,
+            self.table_name
+        ))
+        .execute(&self.pool)
+        .await
+        .map_err(|e| QueueError::BackendError(e.to_string()))?;
+
+        // Without this every dequeue is a sequential scan and a sort of the
+        // whole table, by every worker, several times a second. Partial on
+        // pending so it holds only the work that is left, and ordered the
+        // way dequeue reads it so the first index entry is the answer.
+        sqlx::query(&format!(
+            r#"CREATE INDEX IF NOT EXISTS {} ON {} (
+                priority DESC, (COALESCE(scheduled_at, created_at)) ASC
+            ) WHERE status = 'pending'"#,
+            self.ready_index_name(),
             self.table_name
         ))
         .execute(&self.pool)
@@ -92,18 +111,21 @@ impl QueueBackend for PostgresBackend {
 
     async fn dequeue(&self) -> Result<Option<JobWrapper>> {
         // Get the next job that is pending and ready to be processed
+        // COALESCE rather than `scheduled_at IS NULL OR ...`: the OR cannot
+        // be indexed, and ordering by the same expression means the first
+        // entry under each priority is either due or nothing there is.
         let row = sqlx::query(&format!(
             r#"UPDATE {}
                SET status = 'running', attempts = attempts + 1, updated_at = NOW()
                WHERE id = (
                    SELECT id FROM {}
                    WHERE status = 'pending'
-                   AND (scheduled_at IS NULL OR scheduled_at <= NOW())
-                   ORDER BY priority DESC, created_at ASC
+                   AND COALESCE(scheduled_at, created_at) <= NOW()
+                   ORDER BY priority DESC, COALESCE(scheduled_at, created_at) ASC
                    LIMIT 1
                    FOR UPDATE SKIP LOCKED
                )
-               RETURNING payload"#,
+               RETURNING payload, attempts"#,
             self.table_name, self.table_name
         ))
         .fetch_optional(&self.pool)
@@ -115,8 +137,13 @@ impl QueueBackend for PostgresBackend {
                 .map_err(|e| QueueError::BackendError(e.to_string()))?;
             let mut job: JobWrapper = serde_json::from_value(payload)
                 .map_err(QueueError::SerializationError)?;
+            // The payload was written once, at enqueue. The column is the
+            // only place the attempt count actually accumulates, so take it
+            // from there rather than from the copy frozen inside the row.
+            let attempts: i32 = row.try_get("attempts")
+                .map_err(|e| QueueError::BackendError(e.to_string()))?;
             job.status = crate::job::JobStatus::Running;
-            job.attempts += 1;
+            job.attempts = attempts.max(0) as u32;
             Ok(Some(job))
         } else {
             Ok(None)
@@ -139,7 +166,7 @@ impl QueueBackend for PostgresBackend {
     async fn fail(&self, job_id: &str, error: String) -> Result<()> {
         // Check if max attempts reached
         let row = sqlx::query(&format!(
-            r#"SELECT attempts, max_retries FROM {} WHERE id = $1"#,
+            r#"SELECT attempts, max_attempts FROM {} WHERE id = $1"#,
             self.table_name
         ))
         .bind(job_id)
@@ -150,12 +177,13 @@ impl QueueBackend for PostgresBackend {
         if let Some(row) = row {
             let attempts: i32 = row.try_get("attempts")
                 .map_err(|e| QueueError::BackendError(e.to_string()))?;
-            let max_retries: i32 = row.try_get("max_retries")
+            let max_retries: i32 = row.try_get("max_attempts")
                 .map_err(|e| QueueError::BackendError(e.to_string()))?;
 
             if attempts >= max_retries {
                 // Move to dead letter queue
                 self.move_to_dead_letter_with_error(job_id, error).await?;
+
             } else {
                 // Update status back to pending for retry
                 sqlx::query(&format!(
@@ -173,26 +201,55 @@ impl QueueBackend for PostgresBackend {
     }
 
     async fn retry(&self, job: JobWrapper) -> Result<()> {
-        // First, delete the existing job
-        sqlx::query(&format!(
-            r#"DELETE FROM {} WHERE id = $1"#,
+        // Put the row back to pending in place. Deleting and reinserting
+        // would reset the attempt count, which is the thing that decides
+        // when to stop, and would move the job to the back of its own
+        // priority by giving it a new created_at.
+        let affected = sqlx::query(&format!(
+            r#"UPDATE {} SET status = 'pending', scheduled_at = $2, updated_at = NOW()
+               WHERE id = $1"#,
             self.table_name
         ))
         .bind(&job.id)
+        .bind(
+            job.scheduled_at
+                .and_then(|t| chrono::DateTime::<chrono::Utc>::from_timestamp(t, 0)),
+        )
         .execute(&self.pool)
         .await
-        .map_err(|e| QueueError::BackendError(e.to_string()))?;
+        .map_err(|e| QueueError::BackendError(e.to_string()))?
+        .rows_affected();
 
-        // Then re-enqueue with reset attempts
-        let mut job = job;
-        job.attempts = 0;
-        job.status = crate::job::JobStatus::Pending;
-        
-        self.enqueue(job).await
+        if affected == 0 {
+            // Not in the table any more: whoever is retrying it holds the
+            // only copy, so take theirs.
+            let mut job = job;
+            job.status = crate::job::JobStatus::Pending;
+            return self.enqueue(job).await;
+        }
+
+        Ok(())
     }
 
     async fn move_to_dead_letter(&self, job: JobWrapper) -> Result<()> {
-        self.move_to_dead_letter_with_error(&job.id, job.error.unwrap_or_else(|| "Unknown error".to_string())).await
+        let error = job
+            .error
+            .clone()
+            .unwrap_or_else(|| "Unknown error".to_string());
+        if self.move_to_dead_letter_with_error(&job.id, error.clone()).await? {
+            return Ok(());
+        }
+        // The row is gone, so there is nothing to copy across. Write the
+        // caller's own wrapper instead: returning Ok having stored nothing
+        // loses the job.
+        self.insert_dead_letter(
+            &job.id,
+            &serde_json::to_value(&job)?,
+            job.priority,
+            job.attempts as i32,
+            error,
+        )
+        .await
     }
 
     async fn list_dead_letter(&self) -> Result<Vec<JobWrapper>> {
@@ -264,7 +321,8 @@ impl QueueBackend for PostgresBackend {
 }
 
 impl PostgresBackend {
-    async fn move_to_dead_letter_with_error(&self, job_id: &str, error: String) -> Result<()> {
+    /// Returns whether the job was found in the main queue and moved.
+    async fn move_to_dead_letter_with_error(&self, job_id: &str, error: String) -> Result<bool> {
         // Get the job from the main queue
         let row = sqlx::query(&format!(
             r#"SELECT payload, priority, attempts FROM {} WHERE id = $1"#,
@@ -283,20 +341,8 @@ impl PostgresBackend {
             let attempts: i32 = row.try_get("attempts")
                 .map_err(|e| QueueError::BackendError(e.to_string()))?;
 
-            // Insert into dead letter queue
-            sqlx::query(&format!(
-                r#"INSERT INTO {} (id, payload, priority, attempts, error)
-                   VALUES ($1, $2, $3, $4, $5)"#,
-                self.dlq_table_name
-            ))
-            .bind(job_id)
-            .bind(&payload)
-            .bind(priority)
-            .bind(attempts)
-            .bind(error)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| QueueError::BackendError(e.to_string()))?;
+            self.insert_dead_letter(job_id, &payload, priority, attempts, error)
+                .await?;
 
             // Remove from main queue
             sqlx::query(&format!(
@@ -307,8 +353,43 @@ impl PostgresBackend {
             .execute(&self.pool)
             .await
             .map_err(|e| QueueError::BackendError(e.to_string()))?;
+
+            return Ok(true);
         }
 
+        Ok(false)
+    }
+
+    async fn insert_dead_letter(
+        &self,
+        job_id: &str,
+        payload: &serde_json::Value,
+        priority: i32,
+        attempts: i32,
+        error: String,
+    ) -> Result<()> {
+        // A job retried out of the dead letter queue can land back in it,
+        // and the id is the primary key, so a plain insert fails the second
+        // time round and the job is lost.
+        sqlx::query(&format!(
+            r#"INSERT INTO {} (id, payload, priority, attempts, error)
+               VALUES ($1, $2, $3, $4, $5)
+               ON CONFLICT (id) DO UPDATE SET
+                 payload = EXCLUDED.payload,
+                 priority = EXCLUDED.priority,
+                 attempts = EXCLUDED.attempts,
+                 error = EXCLUDED.error,
+                 updated_at = NOW()"#,
+            self.dlq_table_name
+        ))
+        .bind(job_id)
+        .bind(payload)
+        .bind(priority)
+        .bind(attempts)
+        .bind(error)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| QueueError::BackendError(e.to_string()))?;
         Ok(())
     }
 }
