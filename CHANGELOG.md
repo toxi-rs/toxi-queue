@@ -8,6 +8,8 @@ which remains the full documentation hub.
 
 ### Fixed
 
+- `MemoryBackend` counted an attempt twice per delivery, in `dequeue` and again in `fail`, so a job got roughly half the retry budget it asked for. Postgres and Redis count once, in `dequeue`.
+
 - The Redis backend honours `JobWrapper::priority`. It was a plain `LPUSH`/`RPOP` list, so the field was read off the wrapper and thrown away: an urgent job queued behind a thousand routine ones waited for all thousand. Ready jobs are now a sorted set scored on priority, with the order they were enqueued breaking a tie, and the pop is still one atomic claim.
 - The Redis backend honours `scheduled_at`. It was ignored, so `with_delay` and `with_cron` were decoration and a job scheduled for next week ran on the next poll. Jobs that are not due wait in a sorted set of their own and are promoted when their time comes.
 - `RedisBackend::fail` counts the attempt against the job's own `max_retries` and retires it to the dead letter queue past the limit, the same as the other two backends. It appended a note to a `_failed` list, released the lease and left the job gone from the queue but present nowhere else, so nothing a Redis user failed ever reached the dead letter queue and `list_dead_letter` only ever showed what the caller had put there by hand.

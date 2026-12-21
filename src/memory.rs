@@ -204,7 +204,7 @@ impl QueueBackend for MemoryBackend {
         };
         let seq = lease.seq;
         let mut job = lease.job;
-        job.attempts += 1;
+        // dequeue already counted this delivery, same as postgres
         job.error = Some(error);
 
         if job.attempts >= job.max_retries {
@@ -407,8 +407,15 @@ mod tests {
 
         let done = backend.dequeue().await.unwrap().unwrap();
         backend.complete(&done.id).await.unwrap();
+
+        // a failure with budget left puts the job back, so it comes round
+        // again before the one behind it
         let failed = backend.dequeue().await.unwrap().unwrap();
         backend.fail(&failed.id, "nope".into()).await.unwrap();
+        let returned = backend.dequeue().await.unwrap().unwrap();
+        assert_eq!(returned.id, failed.id);
+        backend.move_to_dead_letter(returned).await.unwrap();
+
         let dead = backend.dequeue().await.unwrap().unwrap();
         backend.move_to_dead_letter(dead).await.unwrap();
 
