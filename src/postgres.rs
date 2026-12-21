@@ -253,8 +253,10 @@ impl QueueBackend for PostgresBackend {
     }
 
     async fn list_dead_letter(&self) -> Result<Vec<JobWrapper>> {
+        // The payload is the wrapper as it was enqueued, so the attempt
+        // count and the error are only in the columns beside it.
         let rows = sqlx::query(&format!(
-            r#"SELECT payload FROM {} ORDER BY created_at DESC"#,
+            r#"SELECT payload, attempts, error FROM {} ORDER BY created_at DESC"#,
             self.dlq_table_name
         ))
         .fetch_all(&self.pool)
@@ -265,7 +267,13 @@ impl QueueBackend for PostgresBackend {
         for row in rows {
             let payload: serde_json::Value = row.try_get("payload")
                 .map_err(|e| QueueError::BackendError(e.to_string()))?;
-            if let Ok(job) = serde_json::from_value::<JobWrapper>(payload) {
+            if let Ok(mut job) = serde_json::from_value::<JobWrapper>(payload) {
+                let attempts: i32 = row.try_get("attempts").unwrap_or(job.attempts as i32);
+                job.attempts = attempts.max(0) as u32;
+                if let Ok(error) = row.try_get::<Option<String>, _>("error") {
+                    job.error = error.filter(|e| !e.is_empty()).or(job.error);
+                }
+                job.status = crate::job::JobStatus::DeadLetter;
                 jobs.push(job);
             }
         }
@@ -309,6 +317,27 @@ impl QueueBackend for PostgresBackend {
         }
 
         Ok(())
+    }
+
+    async fn reclaim(&self, older_than: std::time::Duration) -> Result<u64> {
+        // updated_at is stamped by dequeue, so it is the moment the job was
+        // handed out. attempts is deliberately left alone: dequeue counts
+        // the next one when the job is picked back up, and a job that is
+        // reclaimed over and over has to reach max_attempts eventually.
+        let moved = sqlx::query(&format!(
+            r#"UPDATE {}
+               SET status = 'pending', updated_at = NOW()
+               WHERE status = 'running'
+                 AND updated_at < NOW() - ($1::double precision * INTERVAL '1 second')"#,
+            self.table_name
+        ))
+        .bind(older_than.as_secs_f64())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| QueueError::BackendError(e.to_string()))?
+        .rows_affected();
+
+        Ok(moved)
     }
 
     async fn clear(&self) -> Result<()> {

@@ -13,6 +13,8 @@ pub struct QueueStats {
     pub total_failed: u64,
     /// Total number of jobs retried
     pub total_retried: u64,
+    /// Total number of jobs returned to pending by a reclaim
+    pub total_reclaimed: u64,
     /// Current number of pending jobs
     pub pending_count: u64,
     /// Current number of running jobs
@@ -70,6 +72,17 @@ impl StatsTracker {
     pub async fn increment_dead_letter(&self) {
         let mut stats = self.stats.write().await;
         stats.dead_letter_count += 1;
+    }
+
+    /// Account for `count` jobs put back to pending by a reclaim
+    pub async fn mark_reclaimed(&self, count: u64) {
+        if count == 0 {
+            return;
+        }
+        let mut stats = self.stats.write().await;
+        stats.total_reclaimed += count;
+        stats.running_count = stats.running_count.saturating_sub(count);
+        stats.pending_count += count;
     }
 
     /// Mark a job as running

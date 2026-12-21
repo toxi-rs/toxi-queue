@@ -28,6 +28,9 @@ async fn body_worker_death(f: Fixture) {
 
     let mut recovered = None;
     for _ in 0..20 {
+        // What a worker's own sweep does, on a window short enough that
+        // the test does not sit here for fifteen minutes.
+        f.b().reclaim(Duration::from_millis(50)).await.unwrap();
         if let Some(j) = f.b().dequeue().await.unwrap() {
             recovered = Some(j);
             break;
@@ -35,8 +38,7 @@ async fn body_worker_death(f: Fixture) {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let j = recovered.expect(
-        "the job is gone: a plain RPOP takes it off the list with nowhere to put it, \
-         so a worker that dies between the pop and the work destroys the job",
+        "a job claimed by a worker that never came back has to become runnable again",
     );
     assert_eq!(tag_of(&j), "in flight");
 }

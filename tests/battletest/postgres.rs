@@ -48,6 +48,9 @@ async fn body_worker_death(f: Fixture) {
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut recovered = None;
     while Instant::now() < deadline {
+        // What a worker's own sweep does, on a window short enough that
+        // the test does not sit here for fifteen minutes.
+        f.b().reclaim(Duration::from_millis(50)).await.unwrap();
         if let Some(j) = f.b().dequeue().await.unwrap() {
             recovered = Some(j);
             break;
@@ -55,8 +58,7 @@ async fn body_worker_death(f: Fixture) {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let j = recovered.expect(
-        "a job claimed by a worker that never came back has to become runnable again; \
-         nothing in the backend reclaims it, so it is stuck as 'running' for good",
+        "a job claimed by a worker that never came back has to become runnable again",
     );
     assert_eq!(tag_of(&j), "in flight");
     assert!(j.attempts >= 2, "and the redelivery counts as an attempt");

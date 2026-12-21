@@ -273,38 +273,6 @@ pub const KNOWN_GAPS: &[(Kind, &str, &str)] = &[
         "same cause: the memory dead letter queue is only ever written by an explicit move",
     ),
     (
-        Kind::Postgres,
-        "a_worker_that_dies_holding_a_job_does_not_strand_it_forever",
-        "dequeue marks the row running and nothing ever marks it back. A worker that \
-         is killed, OOMed or redeployed between the claim and the complete leaves the \
-         job as 'running' for ever: no visibility timeout, no lease, no reaper.",
-    ),
-    (
-        Kind::Redis,
-        "a_worker_that_dies_holding_a_job_does_not_lose_it",
-        "dequeue is a plain RPOP, so the job leaves the list with nowhere to put it. A \
-         worker killed between the pop and the work destroys the job outright: there is \
-         no in-flight set to recover it from. Worse than Postgres, which at least keeps \
-         the row.",
-    ),
-    (
-        Kind::Postgres,
-        "the_dead_letter_queue_keeps_the_attempt_count_and_the_error",
-        "PostgresBackend::list_dead_letter reads only the payload column, which is the \
-         wrapper as it was enqueued, so every dead letter entry reports Pending, zero \
-         attempts and no error. The _dlq table has all three in columns of its own.",
-    ),
-    (
-        Kind::Redis,
-        "an_enqueued_job_comes_back_out",
-        "RedisBackend::dequeue returns the stored wrapper untouched, still marked Pending",
-    ),
-    (
-        Kind::Redis,
-        "attempts_are_counted_across_redeliveries",
-        "RedisBackend::dequeue does not increment attempts, so a failing job retries for ever",
-    ),
-    (
         Kind::Redis,
         "priority_decides_what_runs_first",
         "the Redis backend is a plain LPUSH/RPOP list: JobWrapper::priority is ignored",

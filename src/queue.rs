@@ -1,11 +1,11 @@
 use async_trait::async_trait;
-use chrono::Utc;
-use std::collections::BinaryHeap;
 use std::sync::Arc;
-use tokio::sync::Mutex;
-use crate::job::{JobWrapper, JobStatus};
+use std::time::Duration;
+use crate::job::JobWrapper;
 use crate::stats::StatsTracker;
 use crate::Result;
+
+pub use crate::memory::MemoryBackend;
 
 /// Queue backend trait
 #[async_trait]
@@ -26,198 +26,24 @@ pub trait QueueBackend: Send + Sync {
     async fn list_dead_letter(&self) -> Result<Vec<JobWrapper>>;
     /// Retry a job from the dead letter queue
     async fn retry_from_dead_letter(&self, job_id: &str) -> Result<()>;
+    /// Return every job that has been running for longer than `older_than`
+    /// to the pending state, and report how many moved.
+    ///
+    /// A job is in flight from the moment `dequeue` hands it out until
+    /// `complete`, `fail`, `retry` or `move_to_dead_letter` accounts for
+    /// it. A worker that dies in between leaves it there, and this is what
+    /// gets it back. `older_than` is measured from the moment the job was
+    /// handed out, so it must be longer than the slowest job the queue
+    /// runs or a job still being worked on will be handed to someone else
+    /// as well.
+    ///
+    /// Reclaiming does not itself count as an attempt: the attempt the job
+    /// was handed out for is already counted, and the next `dequeue`
+    /// counts the next one, so a job that is reclaimed over and over still
+    /// runs out of attempts and reaches the dead letter queue.
+    async fn reclaim(&self, older_than: Duration) -> Result<u64>;
     /// Clear all jobs from the queue
     async fn clear(&self) -> Result<()>;
-}
-
-/// In-memory queue backend.
-///
-/// Ready jobs live in a max-heap ordered by priority with FIFO tiebreaks;
-/// future-scheduled jobs wait in a min-heap ordered by due time. Both
-/// enqueue and dequeue cost O(log n) instead of the O(n) scan and memmove
-/// of an ordered vector, while preserving the original semantics: highest
-/// priority first among due jobs, FIFO within equal priority.
-pub struct MemoryBackend {
-    inner: Arc<Mutex<MemoryQueue>>,
-    dead_letter: Arc<Mutex<Vec<JobWrapper>>>,
-}
-
-#[derive(Default)]
-struct MemoryQueue {
-    ready: BinaryHeap<ReadyJob>,
-    delayed: BinaryHeap<DelayedJob>,
-    seq: u64,
-}
-
-struct ReadyJob {
-    priority: i32,
-    seq: u64,
-    job: JobWrapper,
-}
-
-impl PartialEq for ReadyJob {
-    fn eq(&self, other: &Self) -> bool {
-        self.priority == other.priority && self.seq == other.seq
-    }
-}
-
-impl Eq for ReadyJob {}
-
-impl PartialOrd for ReadyJob {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for ReadyJob {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // Higher priority first; earlier insertion first on ties.
-        self.priority
-            .cmp(&other.priority)
-            .then_with(|| other.seq.cmp(&self.seq))
-    }
-}
-
-struct DelayedJob {
-    due: i64,
-    seq: u64,
-    job: JobWrapper,
-}
-
-impl PartialEq for DelayedJob {
-    fn eq(&self, other: &Self) -> bool {
-        self.due == other.due && self.seq == other.seq
-    }
-}
-
-impl Eq for DelayedJob {}
-
-impl PartialOrd for DelayedJob {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for DelayedJob {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // Min-heap by due time; earlier insertion first on ties.
-        other
-            .due
-            .cmp(&self.due)
-            .then_with(|| other.seq.cmp(&self.seq))
-    }
-}
-
-impl MemoryBackend {
-    /// Create a new in-memory queue backend
-    pub fn new() -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(MemoryQueue::default())),
-            dead_letter: Arc::new(Mutex::new(Vec::new())),
-        }
-    }
-}
-
-impl Default for MemoryBackend {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[async_trait]
-impl QueueBackend for MemoryBackend {
-    async fn enqueue(&self, mut job: JobWrapper) -> Result<()> {
-        job.status = JobStatus::Pending;
-        let mut inner = self.inner.lock().await;
-        let seq = inner.seq;
-        inner.seq = inner.seq.wrapping_add(1);
-
-        let now = Utc::now().timestamp();
-        match job.scheduled_at {
-            Some(due) if due > now => inner.delayed.push(DelayedJob { due, seq, job }),
-            _ => inner.ready.push(ReadyJob {
-                priority: job.priority,
-                seq,
-                job,
-            }),
-        }
-
-        Ok(())
-    }
-
-    async fn dequeue(&self) -> Result<Option<JobWrapper>> {
-        let mut inner = self.inner.lock().await;
-
-        // Promote due jobs before selecting, so scheduled jobs become
-        // visible exactly when their time arrives.
-        let now = Utc::now().timestamp();
-        while let Some(top) = inner.delayed.peek() {
-            if top.due > now {
-                break;
-            }
-            let delayed = inner.delayed.pop().expect("peeked entry exists");
-            inner.ready.push(ReadyJob {
-                priority: delayed.job.priority,
-                seq: delayed.seq,
-                job: delayed.job,
-            });
-        }
-
-        if let Some(ready) = inner.ready.pop() {
-            let mut job = ready.job;
-            job.status = JobStatus::Running;
-            job.attempts += 1;
-            Ok(Some(job))
-        } else {
-            Ok(None)
-        }
-    }
-
-    async fn complete(&self, _job_id: &str) -> Result<()> {
-        // In memory backend doesn't need to track completed jobs
-        Ok(())
-    }
-
-    async fn fail(&self, _job_id: &str, _error: String) -> Result<()> {
-        // In memory backend doesn't need to track failed jobs
-        Ok(())
-    }
-
-    async fn retry(&self, job: JobWrapper) -> Result<()> {
-        self.enqueue(job).await
-    }
-
-    async fn move_to_dead_letter(&self, mut job: JobWrapper) -> Result<()> {
-        job.status = JobStatus::DeadLetter;
-        let mut dlq = self.dead_letter.lock().await;
-        dlq.push(job);
-        Ok(())
-    }
-
-    async fn list_dead_letter(&self) -> Result<Vec<JobWrapper>> {
-        let dlq = self.dead_letter.lock().await;
-        Ok(dlq.clone())
-    }
-
-    async fn retry_from_dead_letter(&self, job_id: &str) -> Result<()> {
-        let mut dlq = self.dead_letter.lock().await;
-        if let Some(pos) = dlq.iter().position(|j| j.id == job_id) {
-            let mut job = dlq.remove(pos);
-            job.status = JobStatus::Pending;
-            job.attempts = 0;
-            job.error = None;
-            drop(dlq); // Release lock before enqueue
-            self.enqueue(job).await?;
-        }
-        Ok(())
-    }
-
-    async fn clear(&self) -> Result<()> {
-        let mut inner = self.inner.lock().await;
-        inner.ready.clear();
-        inner.delayed.clear();
-        Ok(())
-    }
 }
 
 /// Queue for managing jobs
@@ -295,6 +121,15 @@ impl Queue {
         self.backend.retry_from_dead_letter(job_id).await
     }
 
+    /// Return jobs that have been running for longer than `older_than` to
+    /// the pending state, and report how many moved. See
+    /// [`QueueBackend::reclaim`] for how to choose the window.
+    pub async fn reclaim(&self, older_than: Duration) -> Result<u64> {
+        let moved = self.backend.reclaim(older_than).await?;
+        self.stats.mark_reclaimed(moved).await;
+        Ok(moved)
+    }
+
     /// Clear all jobs from the queue
     pub async fn clear(&self) -> Result<()> {
         self.backend.clear().await?;
@@ -330,90 +165,29 @@ mod tests {
     async fn test_enqueue_dequeue() {
         let queue = Queue::memory();
         let job = JobWrapper::new(&TestJob { value: 42 }).unwrap();
-        
+
         queue.enqueue(job).await.unwrap();
         let dequeued = queue.dequeue().await.unwrap();
-        
+
         assert!(dequeued.is_some());
     }
 
-    #[derive(Serialize, Deserialize)]
-    struct PriorityJob {
-        value: i32,
-        prio: i32,
-    }
-
-    #[async_trait::async_trait]
-    impl Job for PriorityJob {
-        async fn perform(&self) -> crate::Result<()> {
-            Ok(())
-        }
-
-        fn priority(&self) -> i32 {
-            self.prio
-        }
-    }
-
-    async fn dequeue_value(backend: &MemoryBackend) -> Option<i32> {
-        backend
-            .dequeue()
-            .await
-            .unwrap()
-            .map(|job| {
-                serde_json::from_value::<PriorityJob>(job.payload)
-                    .expect("test payload decodes")
-                    .value
-            })
-    }
-
     #[tokio::test]
-    async fn test_priority_ordering() {
-        let backend = MemoryBackend::new();
-        for (value, prio) in [(1, 0), (2, 10), (3, 5)] {
-            backend
-                .enqueue(JobWrapper::new(&PriorityJob { value, prio }).unwrap())
-                .await
-                .unwrap();
-        }
-
-        assert_eq!(dequeue_value(&backend).await, Some(2));
-        assert_eq!(dequeue_value(&backend).await, Some(3));
-        assert_eq!(dequeue_value(&backend).await, Some(1));
-        assert_eq!(dequeue_value(&backend).await, None);
-    }
-
-    #[tokio::test]
-    async fn test_fifo_within_equal_priority() {
-        let backend = MemoryBackend::new();
-        for value in [1, 2, 3] {
-            backend
-                .enqueue(JobWrapper::new(&PriorityJob { value, prio: 0 }).unwrap())
-                .await
-                .unwrap();
-        }
-
-        assert_eq!(dequeue_value(&backend).await, Some(1));
-        assert_eq!(dequeue_value(&backend).await, Some(2));
-        assert_eq!(dequeue_value(&backend).await, Some(3));
-    }
-
-    #[tokio::test]
-    async fn test_delayed_job_waits_for_due_time() {
-        let backend = MemoryBackend::new();
-        let mut delayed =
-            JobWrapper::new(&PriorityJob { value: 99, prio: 100 }).unwrap();
-        delayed.scheduled_at = Some(chrono::Utc::now().timestamp() + 3600);
-        backend.enqueue(delayed).await.unwrap();
-
-        // Not due: nothing available even though priority is highest.
-        assert_eq!(dequeue_value(&backend).await, None);
-
-        // A ready job dequeues while the delayed one waits.
-        backend
-            .enqueue(JobWrapper::new(&PriorityJob { value: 1, prio: 0 }).unwrap())
+    async fn reclaim_moves_the_count_back_from_running_to_pending() {
+        let queue = Queue::memory();
+        queue
+            .enqueue(JobWrapper::new(&TestJob { value: 1 }).unwrap())
             .await
             .unwrap();
-        assert_eq!(dequeue_value(&backend).await, Some(1));
-        assert_eq!(dequeue_value(&backend).await, None);
+        queue.dequeue().await.unwrap().unwrap();
+
+        let before = queue.get_stats().await;
+        assert_eq!((before.running_count, before.pending_count), (1, 0));
+
+        assert_eq!(queue.reclaim(Duration::ZERO).await.unwrap(), 1);
+
+        let after = queue.get_stats().await;
+        assert_eq!((after.running_count, after.pending_count), (0, 1));
+        assert_eq!(after.total_reclaimed, 1);
     }
 }

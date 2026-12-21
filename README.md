@@ -46,11 +46,37 @@ A `JobWrapper` carries a priority, an attempt count, an optional
 priority and release time; `with_cron` computes the next run from the
 expression.
 
+## Jobs nobody finished
+
+A job is in flight from the moment `dequeue` hands it out until `complete`,
+`fail`, `retry` or `move_to_dead_letter` accounts for it. A worker that is
+killed, OOMed or redeployed in between leaves it there, and `reclaim` puts it
+back:
+
+```rust
+// Anything held for more than five minutes goes back to pending.
+let moved = queue.reclaim(Duration::from_secs(5 * 60)).await?;
+```
+
+`Worker` sweeps on its own every quarter of its window, on a 15 minute window
+by default. Set the window above the running time of the slowest job you
+enqueue, or a job that is still being worked on gets handed to a second worker
+as well:
+
+```rust
+Worker::new(queue).reclaim_after(Duration::from_secs(60 * 60)).start().await;
+```
+
+`no_reclaim()` turns the sweep off if you reclaim somewhere else. Reclaiming
+does not count an attempt of its own, so a job that keeps outliving its
+workers still runs out of attempts and reaches the dead letter queue.
+
 ## Dispatch is yours to write
 
 `Worker` is the part that is not finished. It polls the queue on an interval
-across N tasks and marks whatever it pulls complete. It does not deserialise
-the payload and it does not call `Job::perform`, so nothing you enqueue runs
+across N tasks, sweeps for abandoned jobs, and marks whatever it pulls
+complete. It does not deserialise the payload and it does not call
+`Job::perform`, so nothing you enqueue runs
 by itself, and the retry, backoff and dead letter paths are methods you call
 rather than policy the worker applies. Match on `job.name` and dispatch it
 yourself, as the example above does, until that lands.

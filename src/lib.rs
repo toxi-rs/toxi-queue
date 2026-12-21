@@ -33,6 +33,8 @@
 pub mod job;
 /// Queue backends and the Queue type
 pub mod queue;
+/// In-memory queue backend
+pub mod memory;
 /// Worker for processing jobs
 pub mod worker;
 /// Queue statistics
