@@ -8,6 +8,8 @@ which remains the full documentation hub.
 
 ### Fixed
 
+- `MemoryBackend::fail` counts the attempt and retires the job to the dead letter queue past its retry limit, the same as the other backends. It released the lease and nothing else, so a job could fail without limit and never be retired.
+
 - `PostgresBackend::fail` read a `max_retries` column, and the table it creates has `max_attempts`. Every call returned a backend error, so a job that failed was never retried and never reached the dead letter queue: it stayed `running` in the table and no worker could see it again.
 - The attempt count never accumulated. `dequeue` returned the payload written at enqueue time, which is frozen with the count it had then, and `retry` deleted the row and reinserted it with the count reset. A caller that stops after N attempts therefore never stopped: measured as `[1, 1, 1]` over three dequeues of the same job, which is an unbounded retry loop costing a round trip per poll per poisoned job. `dequeue` now reports the column, which is where the count actually lives, and `retry` updates the row in place, which also keeps its position in its priority instead of sending it to the back.
 - `move_to_dead_letter` copied the row out of the main queue and returned `Ok(())` having written nothing when there was no row to copy, which is the case for a worker holding a job it has already completed or one whose payload will not decode. It now falls back to the wrapper it was handed.

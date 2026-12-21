@@ -195,10 +195,26 @@ impl QueueBackend for MemoryBackend {
         Ok(())
     }
 
-    async fn fail(&self, job_id: &str, _error: String) -> Result<()> {
-        // The caller holds the wrapper and decides what happens next, so
-        // all this backend owes is to stop counting the job as in flight.
-        self.inner.lock().await.release(job_id);
+    async fn fail(&self, job_id: &str, error: String) -> Result<()> {
+        // Same contract as the other backends: count the attempt, retire the
+        // job once it is past its limit, otherwise put it back.
+        let mut inner = self.inner.lock().await;
+        let Some(lease) = inner.in_flight.remove(job_id) else {
+            return Ok(());
+        };
+        let seq = lease.seq;
+        let mut job = lease.job;
+        job.attempts += 1;
+        job.error = Some(error);
+
+        if job.attempts >= job.max_retries {
+            job.status = JobStatus::DeadLetter;
+            drop(inner);
+            self.dead_letter.lock().await.push(job);
+        } else {
+            job.status = JobStatus::Pending;
+            inner.push(job, seq);
+        }
         Ok(())
     }
 

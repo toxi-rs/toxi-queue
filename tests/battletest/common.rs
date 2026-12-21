@@ -258,21 +258,6 @@ pub async fn drain(b: &dyn QueueBackend) -> Vec<String> {
 /// Each entry is (backend, test name, what is actually wrong).
 pub const KNOWN_GAPS: &[(Kind, &str, &str)] = &[
     (
-        Kind::Memory,
-        "a_job_past_its_limit_lands_in_the_dead_letter_queue",
-        "MemoryBackend::fail is a no-op, so no number of failures ever retires a job",
-    ),
-    (
-        Kind::Memory,
-        "the_dead_letter_queue_keeps_the_attempt_count_and_the_error",
-        "same cause: nothing reaches the memory dead letter queue through fail()",
-    ),
-    (
-        Kind::Memory,
-        "a_job_retried_out_of_the_dead_letter_queue_runs_again",
-        "same cause: the memory dead letter queue is only ever written by an explicit move",
-    ),
-    (
         Kind::Redis,
         "priority_decides_what_runs_first",
         "the Redis backend is a plain LPUSH/RPOP list: JobWrapper::priority is ignored",
