@@ -158,6 +158,12 @@ pub async fn fixture(kind: Kind, slot: &str) -> Option<Fixture> {
                 .arg(&slot)
                 .arg(format!("{slot}_dlq"))
                 .arg(format!("{slot}_failed"))
+                .arg(format!("{slot}_inflight"))
+                .arg(format!("{slot}_leases"))
+                .arg(format!("{slot}_attempts"))
+                .arg(format!("{slot}_payloads"))
+                .arg(format!("{slot}_scheduled"))
+                .arg(format!("{slot}_seq"))
                 .query_async(&mut conn)
                 .await
                 .expect("clear the previous run's keys");
@@ -256,33 +262,9 @@ pub async fn drain(b: &dyn QueueBackend) -> Vec<String> {
 /// commented out: the suite is the record of where the queue is blind.
 ///
 /// Each entry is (backend, test name, what is actually wrong).
-pub const KNOWN_GAPS: &[(Kind, &str, &str)] = &[
-    (
-        Kind::Redis,
-        "priority_decides_what_runs_first",
-        "the Redis backend is a plain LPUSH/RPOP list: JobWrapper::priority is ignored",
-    ),
-    (
-        Kind::Redis,
-        "a_scheduled_job_stays_invisible_until_its_time",
-        "the Redis backend ignores scheduled_at: a job scheduled for next week runs now",
-    ),
-    (
-        Kind::Redis,
-        "a_job_past_its_limit_lands_in_the_dead_letter_queue",
-        "RedisBackend::fail appends to a _failed list and never consults max_attempts",
-    ),
-    (
-        Kind::Redis,
-        "the_dead_letter_queue_keeps_the_attempt_count_and_the_error",
-        "same cause: nothing reaches the Redis dead letter queue through fail()",
-    ),
-    (
-        Kind::Redis,
-        "a_job_retried_out_of_the_dead_letter_queue_runs_again",
-        "same cause",
-    ),
-];
+///
+/// Empty. Every behaviour in the suite holds on every backend.
+pub const KNOWN_GAPS: &[(Kind, &str, &str)] = &[];
 
 pub fn known_gap(kind: Kind, name: &str) -> Option<&'static str> {
     KNOWN_GAPS

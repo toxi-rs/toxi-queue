@@ -51,6 +51,9 @@ async fn backend(slot: &str) -> Option<(RedisBackend, redis::aio::MultiplexedCon
             format!("{key}_inflight"),
             format!("{key}_leases"),
             format!("{key}_attempts"),
+            format!("{key}_payloads"),
+            format!("{key}_scheduled"),
+            format!("{key}_seq"),
         ])
         .await
         .unwrap();
@@ -73,8 +76,8 @@ async fn a_job_whose_worker_never_came_back_is_handed_out_again() {
     b.enqueue(probe("in flight")).await.unwrap();
 
     let claimed = b.dequeue().await.unwrap().expect("a job to claim");
-    let queued: u64 = conn.llen(&key).await.unwrap();
-    assert_eq!(queued, 0, "it is out of the list");
+    let queued: u64 = conn.zcard(&key).await.unwrap();
+    assert_eq!(queued, 0, "it is out of the queue");
     assert_eq!(
         b.in_flight_count().await.unwrap(),
         1,
@@ -173,4 +176,28 @@ async fn a_job_reclaimed_over_and_over_still_runs_out_of_attempts() {
     assert!(dead.is_some(), "reclaiming must not make a job immortal");
     assert_eq!(b.list_dead_letter().await.unwrap().len(), 1);
     assert!(b.dequeue().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_reclaimed_job_keeps_its_place_in_the_queue() {
+    let Some((b, _conn, _key)) = backend("place").await else {
+        return;
+    };
+    for tag in ["first", "second"] {
+        b.enqueue(probe(tag)).await.unwrap();
+    }
+
+    b.dequeue().await.unwrap().expect("first"); // the worker dies here
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(b.reclaim(Duration::from_millis(5)).await.unwrap(), 1);
+
+    let mut order = Vec::new();
+    while let Some(j) = b.dequeue().await.unwrap() {
+        order.push(
+            serde_json::from_value::<Probe>(j.payload)
+                .expect("payload decodes")
+                .tag,
+        );
+    }
+    assert_eq!(order, vec!["first", "second"], "it went to the back");
 }

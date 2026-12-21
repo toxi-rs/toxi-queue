@@ -42,7 +42,7 @@ queue.complete(&job.id).await?;
 ```
 
 A `JobWrapper` carries a priority, an attempt count, an optional
-`scheduled_at` and an optional cron expression. The memory backend honours
+`scheduled_at` and an optional cron expression. All three backends honour
 priority and release time; `with_cron` computes the next run from the
 expression.
 

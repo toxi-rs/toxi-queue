@@ -8,6 +8,12 @@ which remains the full documentation hub.
 
 ### Fixed
 
+- The Redis backend honours `JobWrapper::priority`. It was a plain `LPUSH`/`RPOP` list, so the field was read off the wrapper and thrown away: an urgent job queued behind a thousand routine ones waited for all thousand. Ready jobs are now a sorted set scored on priority, with the order they were enqueued breaking a tie, and the pop is still one atomic claim.
+- The Redis backend honours `scheduled_at`. It was ignored, so `with_delay` and `with_cron` were decoration and a job scheduled for next week ran on the next poll. Jobs that are not due wait in a sorted set of their own and are promoted when their time comes.
+- `RedisBackend::fail` counts the attempt against the job's own `max_retries` and retires it to the dead letter queue past the limit, the same as the other two backends. It appended a note to a `_failed` list, released the lease and left the job gone from the queue but present nowhere else, so nothing a Redis user failed ever reached the dead letter queue and `list_dead_letter` only ever showed what the caller had put there by hand.
+- A Redis dead letter entry carries the attempt count and the error. The queue stores the wrapper as it was enqueued, which has neither, so both are written beside it and read back over it, as the `_dlq` table does for Postgres.
+- `RedisBackend::retry_from_dead_letter` removes the entry it read rather than a re-serialised guess at its bytes.
+
 - `MemoryBackend::fail` counts the attempt and retires the job to the dead letter queue past its retry limit, the same as the other backends. It released the lease and nothing else, so a job could fail without limit and never be retired.
 
 - `PostgresBackend::fail` read a `max_retries` column, and the table it creates has `max_attempts`. Every call returned a backend error, so a job that failed was never retried and never reached the dead letter queue: it stayed `running` in the table and no worker could see it again.
@@ -28,6 +34,7 @@ which remains the full documentation hub.
 - `reclaim` is a required method on `QueueBackend`, not one with a default. A default returning `Ok(0)` is exactly the silent job loss the method exists to remove, so a backend outside this crate has to say what it does. Any external `impl QueueBackend` has to add it.
 - The Redis backend holds a dequeued job in an in-flight hash with its lease time in a sorted set, written by the same Lua script as the pop. `dequeue` was a plain `RPOP`, so the job left Redis entirely and a worker that died holding it took the only copy with it, leaving nothing for a reclaimer to find. `complete`, `fail`, `retry`, `move_to_dead_letter` and `reclaim` are scripts as well, so there is no step at which the job is in neither the queue nor the in-flight hash.
 - The Redis backend accumulates the attempt count in a hash beside the queue, the way the Postgres backend accumulates it in a column. The payload is written once at enqueue and the count inside it never moved, so a Redis job could be redelivered without limit and never reach the dead letter queue.
+- The Redis key the queue is named after is a sorted set, not a list, and the job payloads live in a hash beside it with the jobs that are not due yet in a second sorted set. A queue left over from an earlier version is a list under that name and the backend will not read it: drain it before upgrading.
 - `MemoryBackend::complete` and `fail` were no-ops. They release the job's lease, `retry` moves it from in flight back into the heap in one step rather than queueing a second copy, and `clear` drops whatever is in flight.
 - `MemoryBackend` lives in `toxi_queue::memory`. It is still re-exported from both `toxi_queue` and `toxi_queue::queue`, so `use toxi_queue::MemoryBackend` is unchanged.
 - sqlx uses the ring TLS backend with no default features, so `aws-lc-sys` and sqlx's macro machinery are not built for it.

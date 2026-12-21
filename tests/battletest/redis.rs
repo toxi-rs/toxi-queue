@@ -182,3 +182,21 @@ async fn a_large_burst_comes_back_whole() {
     }
     assert_eq!(seen.len(), N, "{N} in, {} out", seen.len());
 }
+
+/// The queue breaks a tie between two jobs of equal priority on the order
+/// they arrived, and the thousandth job is not the hundredth.
+#[tokio::test]
+async fn a_long_run_of_equal_priority_keeps_its_order() {
+    let Some(f) = rd("rd_order").await else { return };
+    const N: usize = 2_000;
+    for i in 0..N {
+        f.b().enqueue(job(&format!("j{i}"))).await.unwrap();
+    }
+
+    let mut seen = Vec::with_capacity(N);
+    while let Some(j) = f.b().dequeue().await.unwrap() {
+        seen.push(tag_of(&j));
+    }
+    let want: Vec<String> = (0..N).map(|i| format!("j{i}")).collect();
+    assert_eq!(seen, want);
+}
