@@ -14,7 +14,7 @@ which remains the full documentation hub.
 
 - `Job::backoff` was called by nothing. A job could override it and the override had no effect anywhere. The worker reads it from the job it just ran to set the delay before the next attempt.
 
-- `Job::backoff` and `JobWrapper::calculate_backoff` panicked on arithmetic overflow from the fifty-eighth attempt, which `2_u64.pow(58) * 60` is past. A job with a large `max_retries` that kept failing took the worker's task down with it on the way to the dead letter queue. The multiply saturates.
+- `Job::backoff` and `JobWrapper::calculate_backoff` overflowed from the fifty-ninth attempt, where `60 * 2^59` seconds leaves `u64`: a panic in a debug build, and a wait of whatever the wrap landed on in a release one. A job with a large `max_retries` that kept failing took the worker's task down with it on the way to the dead letter queue. The arithmetic saturates.
 
 - `Queue::retry` and `Queue::move_to_dead_letter` left `running_count` where it was, so a job that was retried or retired stayed counted as running for the life of the process. With the worker driving those paths a queue of failing jobs showed a `running_count` that only ever climbed. Retrying moves the count back to `pending_count`; dead lettering drops it.
 
