@@ -7,6 +7,7 @@
 //!
 //! The modules:
 //!   contract   the same behaviours asserted against all three backends
+//!   worker     the same, driven through Worker rather than the backend
 //!   postgres   crash, connection loss, poison rows, backlog, query plan
 //!   redis      crash, connection loss, dead letter round trip, bursts
 
@@ -14,6 +15,10 @@
 mod common;
 #[path = "battletest/contract.rs"]
 mod contract;
+#[path = "battletest/jobs.rs"]
+mod jobs;
+#[path = "battletest/worker.rs"]
+mod worker;
 #[path = "battletest/postgres.rs"]
 mod postgres;
 #[path = "battletest/redis.rs"]
