@@ -27,16 +27,17 @@ toxi = { version = "4", features = ["queue"] }
 - [Panics](#panics)
 - [Running the worker, and stopping it](#running-the-worker-and-stopping-it)
 - [Priority](#priority)
-- [Scheduled jobs](#scheduled-jobs)
-- [Recurring jobs](#recurring-jobs)
-- [Jobs nobody finished](#jobs-nobody-finished)
-- [Failure, and who knows what happened](#failure-and-who-knows-what-happened)
-- [Statistics](#statistics)
+- [Scheduled and recurring jobs](#scheduled-and-recurring-jobs)
 - [Choosing a backend](#choosing-a-backend)
 - [Writing a backend of your own](#writing-a-backend-of-your-own)
 
-Two longer pieces live beside this file:
+Four longer pieces live beside this file:
 
+- [docs/scheduling.md](docs/scheduling.md): delayed jobs, cron recurrence,
+  and the two things about cron that catch people out.
+- [docs/operating.md](docs/operating.md): jobs nobody finished and how
+  `reclaim` gets them back, the three `Failure` verdicts, and what every
+  statistic counts.
 - [docs/backends.md](docs/backends.md): what each backend stores, where an
   in-flight job lives in it, key and table layout, and operational notes.
 - [docs/writing-a-backend.md](docs/writing-a-backend.md): a complete working
@@ -405,231 +406,33 @@ Priority is set when the job is enqueued and is not reconsidered later. A
 job that fails and goes back keeps the position in its own priority band
 that it had, rather than going to the back of the whole queue.
 
-## Scheduled jobs
+## Scheduled and recurring jobs
 
-`JobWrapper::with_delay` sets `scheduled_at` to a point in the future. The
-job is invisible to `dequeue` until then, whatever its priority:
+`JobWrapper::with_delay` puts a job in the future once;
+`JobWrapper::with_cron` makes it recurring. Both are honoured by all three
+backends, at a resolution of one second.
 
 ```rust
 # use serde::{Deserialize, Serialize};
-# use std::sync::Arc;
 # use std::time::Duration;
-# use toxi_queue::{job::JobWrapper, Job, JobResult, Queue};
-# #[derive(Serialize, Deserialize)] struct Ping;
-# #[async_trait::async_trait] impl Job for Ping {
-#     async fn perform(&self) -> JobResult { Ok(()) }
-#     fn priority(&self) -> i32 { 100 }
-# }
-# #[tokio::main]
-# async fn main() -> Result<(), Box<dyn std::error::Error>> {
-let queue = Arc::new(Queue::memory());
-let later = JobWrapper::new(&Ping)?.with_delay(Duration::from_secs(3600));
-queue.enqueue(later).await?;
-
-assert!(queue.dequeue().await?.is_none(), "not for another hour");
-# Ok(())
-# }
-```
-
-The resolution is one second, since `scheduled_at` is a unix second.
-
-## Recurring jobs
-
-`JobWrapper::with_cron` takes an expression and sets the first release time
-from it. When the worker completes a job that carries one, it books the next
-run from the same expression and enqueues it:
-
-```rust
-# use serde::{Deserialize, Serialize};
-# use std::sync::Arc;
-# use toxi_queue::{job::JobWrapper, Job, JobResult, Queue};
+# use toxi_queue::{job::JobWrapper, Job, JobResult};
 # #[derive(Serialize, Deserialize)] struct Nightly;
 # #[async_trait::async_trait] impl Job for Nightly {
 #     async fn perform(&self) -> JobResult { Ok(()) }
 # }
-# #[tokio::main]
-# async fn main() -> Result<(), Box<dyn std::error::Error>> {
-let queue = Arc::new(Queue::memory());
-// second minute hour day-of-month month day-of-week, so: 02:30 every day.
-let nightly = JobWrapper::new(&Nightly)?.with_cron("0 30 2 * * *".to_string());
-assert!(nightly.scheduled_at.is_some());
-queue.enqueue(nightly).await?;
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let in_an_hour = JobWrapper::new(&Nightly)?.with_delay(Duration::from_secs(3600));
+
+// Six fields, not five: second minute hour day-of-month month day-of-week.
+let daily = JobWrapper::new(&Nightly)?.with_cron("0 30 2 * * *".to_string());
+# let _ = (in_an_hour, daily);
 # Ok(())
 # }
 ```
 
-The expression has six fields, not the five of crontab: second, minute,
-hour, day of month, month, day of week, with an optional seventh for the
-year. `"0 0 * * * *"` is hourly on the hour, `"* * * * * *"` is every
-second. Times are UTC.
-
-Two things to know about it.
-
-A recurring job only recurs if a worker completes it. The next run is booked
-by the worker when `perform` returns `Ok`, so a job that fails does not
-reschedule: it retries, and if it exhausts its attempts it dead letters and
-the series stops. There is no separate scheduler process keeping the
-sequence alive.
-
-An expression that will not parse does not raise an error at `with_cron`.
-`scheduled_at` is left unset, so the job runs at once, and when it completes
-the worker finds no next run, logs that the job stops here, and does not
-enqueue anything further. Validate the expression yourself if it comes from
-configuration.
-
-## Jobs nobody finished
-
-A job is in flight from the moment `dequeue` hands it out until `complete`,
-`fail`, `retry` or `move_to_dead_letter` accounts for it. A worker that is
-killed, OOMed or rolled out from under a running job never gets to the
-accounting step, and the job stays in flight with nobody working it.
-
-`reclaim` is what gets it back. It returns everything held longer than the
-window you give it to the pending state and reports how many moved:
-
-```rust
-# use std::sync::Arc;
-# use std::time::Duration;
-# use toxi_queue::Queue;
-# #[tokio::main]
-# async fn main() -> Result<(), Box<dyn std::error::Error>> {
-let queue = Arc::new(Queue::memory());
-let moved = queue.reclaim(Duration::from_secs(5 * 60)).await?;
-println!("{moved} job(s) put back");
-# Ok(())
-# }
-```
-
-A `Worker` sweeps on its own. The default window is
-`DEFAULT_RECLAIM_AFTER`, fifteen minutes, and the sweep runs every quarter
-of the window, clamped to at most once a minute:
-
-```rust
-# use std::sync::Arc;
-# use std::time::Duration;
-# use toxi_queue::{Queue, Worker};
-# fn main() {
-# let queue = Arc::new(Queue::memory());
-let worker = Worker::new(queue).reclaim_after(Duration::from_secs(60 * 60));
-assert_eq!(worker.reclaim_window(), Some(Duration::from_secs(3600)));
-# }
-```
-
-**Set the window above the running time of your slowest job.** The window is
-measured from the moment the job was handed out, and the backend cannot tell
-a worker that died from one that is simply taking a long time. A window
-shorter than your slowest job hands that job to a second worker while the
-first is still running it.
-
-`no_reclaim()` turns the sweep off, for a deployment that reclaims from
-somewhere else. With no sweep anywhere, a job whose worker died stays in
-flight until something calls `Queue::reclaim`.
-
-Reclaiming does not count an attempt of its own. The attempt the job was
-handed out for is already counted, and the next `dequeue` counts the next
-one, so a job that keeps outliving its workers still runs out of attempts
-and reaches the dead letter queue rather than cycling forever.
-
-## Failure, and who knows what happened
-
-`Queue::fail` is the direct route for code that holds a job and has decided
-it failed, without going through a `Worker`. It returns what the backend
-did with it:
-
-```rust
-# use std::sync::Arc;
-# use serde::{Deserialize, Serialize};
-# use toxi_queue::{job::JobWrapper, Failure, Job, JobResult, Queue};
-# #[derive(Serialize, Deserialize)] struct Ping;
-# #[async_trait::async_trait] impl Job for Ping {
-#     async fn perform(&self) -> JobResult { Ok(()) }
-#     fn max_retries(&self) -> u32 { 0 }
-# }
-# #[tokio::main]
-# async fn main() -> Result<(), Box<dyn std::error::Error>> {
-let queue = Arc::new(Queue::memory());
-queue.enqueue(JobWrapper::new(&Ping)?).await?;
-let job = queue.dequeue().await?.expect("a job is waiting");
-
-match queue.fail(&job.id, "upstream timed out".into()).await? {
-    Failure::Requeued => println!("another attempt is waiting"),
-    Failure::DeadLettered => println!("out of attempts"),
-    Failure::Unknown => println!("nothing was in flight under that id"),
-}
-
-// max_retries of 0, so the first failure retires it.
-assert_eq!(queue.get_stats().await.dead_letter_count, 1);
-# Ok(())
-# }
-```
-
-The verdict comes from the backend because the backend is the only thing
-that knows. The attempt count lives in the backend, in a Postgres column, a
-Redis hash or a memory lease, and it is the backend that compares it to the
-job's limit and decides between another attempt and the dead letter queue.
-A caller cannot work it out from the wrapper it is holding, which was
-frozen at enqueue time.
-
-Which is why `Queue::fail` can move `dead_letter_count` rather than only
-`total_failed`: it is told which of the two happened.
-
-`Failure::Unknown` means nothing was in flight under that id. No job moved
-and no gauge moved. You get it from failing an id that was already
-completed, already dead lettered, or never existed.
-
-Note that a `Worker` does not take this route. It calls `Queue::retry` or
-`Queue::move_to_dead_letter` directly, because it has the decoded job and
-the job's own backoff in hand and wants to set the retry delay. `Queue::fail`
-is for the other callers.
-
-## Statistics
-
-`Queue::get_stats` returns a `QueueStats` snapshot. Five counters that only
-go up, and three gauges that go up and down:
-
-| Field               | Kind    | What it counts                                        |
-|---------------------|---------|-------------------------------------------------------|
-| `total_enqueued`    | Counter | Calls to `enqueue` that succeeded                      |
-| `total_processed`   | Counter | Calls to `complete` that succeeded                     |
-| `total_failed`      | Counter | Calls to `fail` that moved a job, either way           |
-| `total_retried`     | Counter | Calls to `retry` that succeeded                        |
-| `total_reclaimed`   | Counter | Jobs put back to pending by `reclaim`, summed          |
-| `pending_count`     | Gauge   | Enqueued or put back, and not yet handed out           |
-| `running_count`     | Gauge   | Handed out by `dequeue` and not yet accounted for      |
-| `dead_letter_count` | Gauge   | Retired to the dead letter queue                       |
-
-Which call moves which:
-
-| Call                               | Effect                                                |
-|------------------------------------|-------------------------------------------------------|
-| `enqueue`                          | `total_enqueued` +1, `pending_count` +1                |
-| `dequeue`, when it returns a job   | `pending_count` -1, `running_count` +1                 |
-| `complete`                         | `total_processed` +1, `running_count` -1               |
-| `fail` returning `Requeued`        | `total_failed` +1, `running_count` -1, `pending_count` +1 |
-| `fail` returning `DeadLettered`    | `total_failed` +1, `running_count` -1, `dead_letter_count` +1 |
-| `fail` returning `Unknown`         | nothing moves                                          |
-| `retry`                            | `total_retried` +1, `running_count` -1, `pending_count` +1 |
-| `move_to_dead_letter`              | `dead_letter_count` +1, `running_count` -1             |
-| `reclaim` returning n              | `total_reclaimed` +n, `running_count` -n, `pending_count` +n |
-| `clear`                            | everything back to zero                                |
-
-Two things to hold on to.
-
-**These are counted in this process, by this `Queue`, as it makes the
-calls.** They are not read back from the backend. Two processes working one
-Postgres queue each see their own half of the traffic, and a `Queue`
-constructed fresh starts at zero over a queue that is already full. For a
-figure that covers the whole queue, count rows in the backend.
-
-**The gauges saturate at zero rather than going negative.** A `complete` for
-a job this `Queue` never dequeued leaves `running_count` at 0 rather than
-underflowing. So the gauges are a good signal and a poor ledger: a
-`running_count` that only climbs means jobs are being handed out and not
-accounted for, which is the shape of workers dying mid-job, and
-`total_reclaimed` climbing beside it confirms it.
-
-Note that `clear` zeroes `dead_letter_count` along with everything else,
-while the dead letter queue itself keeps its contents.
+A recurring job only recurs if a worker completes it, and an expression
+that will not parse is not reported at `with_cron`. Both of those, and the
+field layout, are in [docs/scheduling.md](docs/scheduling.md).
 
 ## Choosing a backend
 
@@ -669,15 +472,9 @@ Pick memory for tests and for single process work you can afford to lose.
 Pick Postgres when you already run one and want the jobs in the same
 transaction log as the rest of your data. Pick Redis for throughput.
 
-All three pass the same contract tests, in `tests/battletest/contract.rs`:
-enqueue and dequeue, completion, attempt counting across redeliveries,
-priority ordering, FIFO within a priority, scheduled release, dead
-lettering with the attempt count and the error, retry out of the dead
-letter queue, clear, and two concurrent workers never being handed the same
-job.
-
-See [docs/backends.md](docs/backends.md) for what each one stores, and how
-an in-flight job is represented in it.
+All three are held to one set of contract tests, in
+`tests/battletest/contract.rs`. See [docs/backends.md](docs/backends.md)
+for what each one stores and how an in-flight job is represented in it.
 
 ## Writing a backend of your own
 
@@ -686,70 +483,26 @@ citizen: `Queue::new` takes an `Arc<dyn QueueBackend>` and has no idea where
 it came from. If you want SQLite, NATS, DynamoDB or a mock that fails on
 demand, implement the trait.
 
-The twelve methods:
+Two of its methods are worth knowing about before you start.
 
-| Method                   | Contract                                                        |
-|--------------------------|------------------------------------------------------------------|
-| `enqueue`                | Store the job as pending. Honour `priority` and `scheduled_at`.   |
-| `dequeue`                | Hand out the highest priority due job, count the attempt, hold it in flight. |
-| `complete`               | Release the job. It must not come back.                           |
-| `fail`                   | Count it against the limit, requeue or retire, and say which.     |
-| `retry`                  | Put the caller's copy back without counting an attempt.           |
-| `move_to_dead_letter`    | Retire the caller's copy, error and attempt count included.       |
-| `list_dead_letter`       | Everything retired, with `attempts`, `error` and a `DeadLetter` status. |
-| `retry_from_dead_letter` | Take it out, reset attempts and error, enqueue it again.          |
-| `reclaim`                | Put back everything in flight longer than the window, and count it. |
-| `clear`                  | Empty the queue. The dead letter queue is left alone.             |
-
-Two of them deserve a paragraph each.
-
-**`fail` returns `Failure`, not `()`.** The backend holds the attempt count,
-so the backend is the only thing that can compare it to the job's
-`max_retries` and decide. Return `Failure::Requeued` if the job went back on
-the queue, `Failure::DeadLettered` if it was retired, and `Failure::Unknown`
-if nothing was in flight under that id. `Queue::fail` moves
-`dead_letter_count` or `pending_count` on the strength of that answer, so a
-backend that always reports `Requeued` makes the stats lie.
+**`fail` returns `Failure`, not `()`.** The backend holds the attempt
+count, so the backend is the only thing that can compare it to the job's
+`max_retries` and decide. Return `Requeued` if the job went back on the
+queue, `DeadLettered` if it was retired, and `Unknown` if nothing was in
+flight under that id. `Queue::fail` moves `dead_letter_count` or
+`pending_count` on the strength of that answer, so a backend that always
+reports `Requeued` makes the statistics lie.
 
 **`reclaim` is a required method, with no default.** A default returning
 `Ok(0)` would compile, and would mean a job whose worker died is never seen
 again, silently, in a backend whose author never thought about it. That is
 the exact failure the method exists to remove, so the trait makes you say
 what your backend does. If your storage genuinely cannot express it, return
-an error that says so, rather than `Ok(0)`.
+an error that says so rather than `Ok(0)`.
 
-The skeleton:
-
-```rust
-use async_trait::async_trait;
-use std::time::Duration;
-use toxi_queue::job::JobWrapper;
-use toxi_queue::{Failure, QueueBackend, QueueError, Result};
-
-struct MyBackend;
-
-#[async_trait]
-impl QueueBackend for MyBackend {
-    async fn enqueue(&self, _job: JobWrapper) -> Result<()> { todo!() }
-    async fn dequeue(&self) -> Result<Option<JobWrapper>> { todo!() }
-    async fn complete(&self, _job_id: &str) -> Result<()> { todo!() }
-    async fn fail(&self, _job_id: &str, _error: String) -> Result<Failure> { todo!() }
-    async fn retry(&self, _job: JobWrapper) -> Result<()> { todo!() }
-    async fn move_to_dead_letter(&self, _job: JobWrapper) -> Result<()> { todo!() }
-    async fn list_dead_letter(&self) -> Result<Vec<JobWrapper>> { todo!() }
-    async fn retry_from_dead_letter(&self, _job_id: &str) -> Result<()> { todo!() }
-
-    async fn reclaim(&self, _older_than: Duration) -> Result<u64> {
-        // Not Ok(0). Either do it, or say you cannot.
-        Err(QueueError::BackendError("reclaim is not supported".into()))
-    }
-
-    async fn clear(&self) -> Result<()> { todo!() }
-}
-```
-
-[docs/writing-a-backend.md](docs/writing-a-backend.md) builds a complete one
-and runs the contract against it.
+[docs/writing-a-backend.md](docs/writing-a-backend.md) builds a complete
+one method by method, runs a `Worker` against it, and lists the six places
+it is easy to get wrong.
 
 [Docs](https://rust-toxi.dev/docs/toxi-queue) ·
 [Repo](https://github.com/toxi-rs/toxi-queue) ·

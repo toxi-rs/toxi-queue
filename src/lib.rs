@@ -151,6 +151,12 @@ mod prose {
     #[doc = include_str!("../docs/backends.md")]
     pub struct Backends;
 
+    #[doc = include_str!("../docs/operating.md")]
+    pub struct Operating;
+
+    #[doc = include_str!("../docs/scheduling.md")]
+    pub struct Scheduling;
+
     #[doc = include_str!("../docs/writing-a-backend.md")]
     pub struct WritingABackend;
 }
