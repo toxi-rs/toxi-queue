@@ -62,16 +62,20 @@ impl StatsTracker {
         }
     }
 
-    /// Increment the retried counter
+    /// Increment the retried counter. The job stops running and goes back
+    /// to waiting, so the gauges move with it.
     pub async fn increment_retried(&self) {
         let mut stats = self.stats.write().await;
         stats.total_retried += 1;
+        stats.running_count = stats.running_count.saturating_sub(1);
+        stats.pending_count += 1;
     }
 
     /// Increment the dead letter counter
     pub async fn increment_dead_letter(&self) {
         let mut stats = self.stats.write().await;
         stats.dead_letter_count += 1;
+        stats.running_count = stats.running_count.saturating_sub(1);
     }
 
     /// Account for `count` jobs put back to pending by a reclaim
