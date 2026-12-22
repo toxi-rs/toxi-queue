@@ -1,3 +1,16 @@
+//! The [`Queue`] front door and the [`QueueBackend`] trait behind it.
+//!
+//! [`Queue`] owns an `Arc<dyn QueueBackend>` and a [`StatsTracker`]. Every
+//! method here forwards to the backend and then moves whichever gauge the
+//! call moved, so the counters follow the work without the backend having
+//! to know they exist.
+//!
+//! [`QueueBackend`] is public because a backend outside this crate is meant
+//! to work as well as the three inside it. See
+//! [docs/writing-a-backend.md] for a complete worked implementation.
+//!
+//! [docs/writing-a-backend.md]: https://github.com/toxi-rs/toxi-queue/blob/main/docs/writing-a-backend.md
+
 use async_trait::async_trait;
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,6 +21,16 @@ use crate::Result;
 pub use crate::memory::MemoryBackend;
 
 /// What a backend did with a job it was told had failed.
+///
+/// Returned by [`QueueBackend::fail`] and passed straight through by
+/// [`Queue::fail`]. The backend holds the attempt count, so the backend is
+/// the only thing that can compare it to the job's `max_retries` and decide
+/// between another attempt and the dead letter queue. A caller cannot work
+/// it out from the wrapper it is holding, which was frozen at enqueue time.
+///
+/// [`Queue::fail`] moves `dead_letter_count` or `pending_count` on the
+/// strength of this answer, so a backend that always reports `Requeued`
+/// leaves `dead_letter_count` at zero however many jobs it retires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
     /// Attempts remain, so it is back in the queue.
@@ -18,7 +41,39 @@ pub enum Failure {
     Unknown,
 }
 
-/// Queue backend trait
+/// Where jobs actually live.
+///
+/// Implemented here by [`MemoryBackend`](crate::MemoryBackend),
+/// [`PostgresBackend`](crate::PostgresBackend) and
+/// [`RedisBackend`](crate::RedisBackend), and meant to be implemented
+/// outside this crate too: [`Queue::new`] takes an `Arc<dyn QueueBackend>`
+/// and has no idea where it came from.
+///
+/// # The contract
+///
+/// A job is **in flight** from the moment [`dequeue`](Self::dequeue) hands
+/// it out until [`complete`](Self::complete), [`fail`](Self::fail),
+/// [`retry`](Self::retry) or
+/// [`move_to_dead_letter`](Self::move_to_dead_letter) accounts for it.
+/// Representing that state is the backend's job, because it is the state a
+/// crashed worker leaves a job in and the state
+/// [`reclaim`](Self::reclaim) has to find.
+///
+/// Four things every implementation has to get right:
+///
+/// - **Count the attempt in `dequeue`**, on handout, not on failure, and
+///   not in both. The count is what decides when to give up.
+/// - **Honour `priority` and `scheduled_at`.** Highest priority first among
+///   the jobs that are due, oldest first within a priority.
+/// - **`fail` reports which of three things happened.** See [`Failure`].
+/// - **`reclaim` does what it says, or returns an error.** Never `Ok(0)`.
+///
+/// `clear` empties the queue and leaves the dead letter queue alone.
+///
+/// A complete worked implementation, and the contract tests to check one
+/// against, are in [docs/writing-a-backend.md].
+///
+/// [docs/writing-a-backend.md]: https://github.com/toxi-rs/toxi-queue/blob/main/docs/writing-a-backend.md
 #[async_trait]
 pub trait QueueBackend: Send + Sync {
     /// Enqueue a job
@@ -60,7 +115,21 @@ pub trait QueueBackend: Send + Sync {
     async fn clear(&self) -> Result<()>;
 }
 
-/// Queue for managing jobs
+/// A queue: a backend, plus the counters that follow the work through it.
+///
+/// ```rust
+/// # use std::sync::Arc;
+/// # use toxi_queue::{MemoryBackend, Queue};
+/// # fn main() {
+/// let from_parts = Queue::new(Arc::new(MemoryBackend::new()));
+/// let shorthand = Queue::memory();
+/// # let _ = (from_parts, shorthand);
+/// # }
+/// ```
+///
+/// A [`Worker`](crate::Worker) takes an `Arc<Queue>`, and several workers
+/// can share one. The statistics are per `Queue` and counted in this
+/// process; see [`stats`](crate::stats).
 pub struct Queue {
     backend: Arc<dyn QueueBackend>,
     stats: StatsTracker,

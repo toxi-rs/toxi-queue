@@ -1,3 +1,24 @@
+//! The PostgreSQL backend.
+//!
+//! Two tables and one partial index, created by
+//! [`PostgresBackend::new`] if they are not already there. A job in flight
+//! is its own row with `status = 'running'` and `updated_at` stamped at
+//! handout, so there is no separate lease table and
+//! [`reclaim`](PostgresBackend::reclaim) is one `UPDATE`.
+//!
+//! The claim is `FOR UPDATE SKIP LOCKED` inside the dequeue statement,
+//! which is what keeps two workers off the same row.
+//!
+//! The attempt count lives in the `attempts` column, not in the stored
+//! payload: the payload is written once at enqueue and is frozen with
+//! whatever the count was then.
+//!
+//! The table name is interpolated into the SQL, since an identifier cannot
+//! be bound as a parameter. Pass a literal you control, never anything
+//! derived from user input.
+//!
+//! Table and index layout is in `docs/backends.md`.
+
 use async_trait::async_trait;
 use sqlx::{PgPool, Row};
 use crate::{Failure, QueueBackend, job::JobWrapper, Result, QueueError};
@@ -10,7 +31,23 @@ pub struct PostgresBackend {
 }
 
 impl PostgresBackend {
-    /// Create a new PostgreSQL queue backend
+    /// Open the backend, creating what it needs if it is not there.
+    ///
+    /// Creates `table_name`, `{table_name}_dlq` and the partial index the
+    /// dequeue reads, all `IF NOT EXISTS`, so it is safe on every boot.
+    ///
+    /// ```rust,no_run
+    /// # use std::sync::Arc;
+    /// # use toxi_queue::{PostgresBackend, Queue};
+    /// # async fn example(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
+    /// let queue = Queue::new(Arc::new(PostgresBackend::new(pool, "jobs").await?));
+    /// # let _ = queue;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// `table_name` goes into the SQL as written. It must be a literal you
+    /// control.
     pub async fn new(pool: PgPool, table_name: &str) -> Result<Self> {
         let backend = Self {
             pool,

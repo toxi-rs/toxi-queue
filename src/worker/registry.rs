@@ -32,9 +32,31 @@ pub(crate) enum Ran {
 /// [`Job::name`], which is the same name [`JobWrapper::new`] wrote down at
 /// enqueue time.
 ///
-/// ```rust,ignore
-/// let worker = Worker::new(queue).register::<SendEmail>().register::<Resize>();
+/// ```rust
+/// # use serde::{Deserialize, Serialize};
+/// # use toxi_queue::{Job, JobRegistry, JobResult};
+/// # #[derive(Serialize, Deserialize)] struct SendEmail;
+/// # #[async_trait::async_trait] impl Job for SendEmail {
+/// #     async fn perform(&self) -> JobResult { Ok(()) }
+/// #     fn name() -> &'static str { "send_email" }
+/// # }
+/// # #[derive(Serialize, Deserialize)] struct Resize;
+/// # #[async_trait::async_trait] impl Job for Resize {
+/// #     async fn perform(&self) -> JobResult { Ok(()) }
+/// #     fn name() -> &'static str { "resize" }
+/// # }
+/// # fn main() {
+/// // Built up front and shared, rather than one Worker::register at a time.
+/// let registry = JobRegistry::new().with::<SendEmail>().with::<Resize>();
+///
+/// assert!(registry.knows("send_email"));
+/// assert!(!registry.knows("transcode"));
+/// assert_eq!(registry.names().count(), 2);
+/// # }
 /// ```
+///
+/// Registering two types under one name is not an error: the second call
+/// replaces the first.
 ///
 /// A job whose name is not registered cannot be run, so the worker fails it
 /// and it walks its retries into the dead letter queue like any other

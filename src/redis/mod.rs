@@ -1,3 +1,14 @@
+//! The Redis backend.
+//!
+//! Nine keys derived from the one you name, and every operation that
+//! touches more than one of them is a Lua script, so there is no instant at
+//! which a job is in neither the queue nor the in-flight hash. The layout
+//! and the scripts are described in [`lua`] and in `docs/backends.md`.
+//!
+//! The key you name is a sorted set. A queue left over from before 4.0.0 is
+//! a plain list under that name and the backend will not read it, so drain
+//! the old queue rather than pointing a new worker at it.
+
 use async_trait::async_trait;
 use redis::{AsyncCommands, Client, Script};
 use serde::{Deserialize, Serialize};
@@ -47,7 +58,22 @@ struct DeadEntry {
 }
 
 impl RedisBackend {
-    /// Create a new Redis queue backend
+    /// Open the backend. Nothing is contacted until the first operation.
+    ///
+    /// `queue_key` names the ready sorted set; eight more keys are derived
+    /// from it by suffix, listed in `docs/backends.md`. Two backends with
+    /// the same key are the same queue, which is how several processes
+    /// share one.
+    ///
+    /// ```rust,no_run
+    /// # use std::sync::Arc;
+    /// # use toxi_queue::{Queue, RedisBackend};
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let queue = Queue::new(Arc::new(RedisBackend::new("redis://127.0.0.1/", "jobs")?));
+    /// # let _ = queue;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn new(url: &str, queue_key: &str) -> Result<Self> {
         let client = Client::open(url).map_err(|e| QueueError::BackendError(e.to_string()))?;
 

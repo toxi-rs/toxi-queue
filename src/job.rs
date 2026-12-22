@@ -1,3 +1,10 @@
+//! The [`Job`] trait, and [`JobWrapper`], the thing that is actually stored.
+//!
+//! A queue holds a name and a blob of JSON. [`JobWrapper::new`] is what
+//! turns your type into that, reading the name, the retry budget and the
+//! priority off the [`Job`] impl; a [`JobRegistry`](crate::JobRegistry) is
+//! what turns it back again on the other side.
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -23,23 +30,79 @@ pub enum JobStatus {
 /// Job result
 pub type JobResult = Result<()>;
 
-/// Trait for background jobs
+/// A background job: a serialisable type that knows how to do one thing.
+///
+/// Only [`perform`](Self::perform) is required.
+///
+/// ```rust
+/// use serde::{Deserialize, Serialize};
+/// use std::time::Duration;
+/// use toxi_queue::{Job, JobResult, QueueError};
+///
+/// #[derive(Serialize, Deserialize)]
+/// struct Resize {
+///     upload_id: u64,
+///     width: u32,
+/// }
+///
+/// #[async_trait::async_trait]
+/// impl Job for Resize {
+///     async fn perform(&self) -> JobResult {
+///         if self.width == 0 {
+///             return Err(QueueError::JobFailed("width of zero".into()));
+///         }
+///         Ok(())
+///     }
+///
+///     fn max_retries(&self) -> u32 { 5 }
+///     fn backoff(&self, attempt: u32) -> Duration {
+///         Duration::from_secs(30 * 2u64.pow(attempt.min(10)))
+///     }
+///     fn priority(&self) -> i32 { 5 }
+///     fn name() -> &'static str { "resize" }
+/// }
+/// ```
+///
+/// Everything but `perform` is read once, at
+/// [`JobWrapper::new`], and written onto the wrapper. Changing
+/// `max_retries` or `priority` later does not reach jobs already queued.
+/// `backoff` is the exception: the worker reads it off the decoded job
+/// each time it runs one.
 #[async_trait]
 pub trait Job: Send + Sync + Serialize + for<'de> Deserialize<'de> {
-    /// Perform the job
+    /// Do the work.
+    ///
+    /// `Ok(())` completes the job. `Err(e)` fails it, and `e.to_string()`
+    /// is what lands in `job.error` and in the dead letter queue, so make
+    /// it say something. A panic is caught and treated as a failure.
     async fn perform(&self) -> JobResult;
-    
-    /// Maximum number of retries
+
+    /// How many times the job may run in total. Three by default.
+    ///
+    /// Not the number of extra attempts: the attempt is counted when the
+    /// job is handed out, and the comparison that decides whether to go
+    /// again is `attempts < max_retries`. So 3 means three runs, 1 means
+    /// one run and no retry, and 0 retires the job on its first failure.
     fn max_retries(&self) -> u32 {
         3
     }
-    
+
     /// How long to wait before the next attempt.
+    ///
+    /// `attempt` is the count of the run that just failed, so the first
+    /// call is `backoff(1)`. The default is 60 seconds doubling per
+    /// attempt, saturating rather than overflowing at the far end.
+    ///
+    /// The wait is applied through `scheduled_at`, which is a unix second,
+    /// so a backoff under one second is no wait at all.
     fn backoff(&self, attempt: u32) -> Duration {
         exponential(attempt)
     }
-    
-    /// Job priority (higher = more important)
+
+    /// Higher runs first. Zero by default, and negative is allowed.
+    ///
+    /// Honoured by all three backends, with jobs of equal priority running
+    /// in the order they were enqueued.
     fn priority(&self) -> i32 {
         0
     }
@@ -50,6 +113,31 @@ pub trait Job: Send + Sync + Serialize + for<'de> Deserialize<'de> {
     /// a worker's registry looks the type up by, so it has to be stable for
     /// as long as a job of this type can be sitting in a queue. The default
     /// is the Rust path of the type, which moves when the type does.
+    ///
+    /// **This is an associated function, not a method.** A registry has to
+    /// map a stored name back to a type before it has an instance to ask,
+    /// so the name cannot depend on one. An impl that overrides it takes no
+    /// `&self`:
+    ///
+    /// ```rust
+    /// # use serde::{Deserialize, Serialize};
+    /// # use toxi_queue::{Job, JobResult};
+    /// # #[derive(Serialize, Deserialize)]
+    /// # struct SendEmail;
+    /// #[async_trait::async_trait]
+    /// impl Job for SendEmail {
+    ///     async fn perform(&self) -> JobResult { Ok(()) }
+    ///
+    ///     fn name() -> &'static str {
+    ///         "send_email"
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// Pin it like that on any job that can be sitting in a Postgres or
+    /// Redis queue across a refactor. Leave it to the default and moving
+    /// the module the type lives in strands every job already enqueued
+    /// under the old path.
     fn name() -> &'static str
     where
         Self: Sized,
@@ -68,7 +156,32 @@ fn exponential(attempt: u32) -> Duration {
     Duration::from_secs(secs)
 }
 
-/// Job wrapper for storage
+/// A job as it is actually stored: the name, the payload and the bookkeeping.
+///
+/// ```rust
+/// # use serde::{Deserialize, Serialize};
+/// # use std::time::Duration;
+/// # use toxi_queue::{job::JobWrapper, Job, JobResult};
+/// # #[derive(Serialize, Deserialize)] struct Nightly;
+/// # #[async_trait::async_trait] impl Job for Nightly {
+/// #     async fn perform(&self) -> JobResult { Ok(()) }
+/// #     fn name() -> &'static str { "nightly" }
+/// # }
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let now = JobWrapper::new(&Nightly)?;
+/// assert_eq!(now.name, "nightly");
+/// assert_eq!(now.attempts, 0);
+/// assert!(now.scheduled_at.is_none());
+///
+/// let later = JobWrapper::new(&Nightly)?.with_delay(Duration::from_secs(3600));
+/// assert!(later.scheduled_at.is_some());
+///
+/// // second minute hour day-of-month month day-of-week: 02:30 daily, UTC.
+/// let daily = JobWrapper::new(&Nightly)?.with_cron("0 30 2 * * *".to_string());
+/// assert!(daily.scheduled_at.is_some());
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobWrapper {
     /// Unique job identifier
@@ -126,7 +239,21 @@ impl JobWrapper {
         self
     }
 
-    /// Schedule job with cron expression (e.g., "0 0 * * * *" for hourly)
+    /// Make the job recurring, and set its first release time.
+    ///
+    /// The expression has six fields, not the five of crontab: second,
+    /// minute, hour, day of month, month, day of week, with an optional
+    /// seventh for the year. `"0 0 * * * *"` is hourly on the hour,
+    /// `"* * * * * *"` is every second. Times are UTC.
+    ///
+    /// The next run is booked by the worker when the job completes, so a
+    /// recurring job only recurs if something completes it: a job that
+    /// fails retries, and if it exhausts its attempts the series stops.
+    ///
+    /// An expression that will not parse is not reported here. It leaves
+    /// `scheduled_at` unset, so the job runs at once, and when it completes
+    /// the worker finds no next run and logs that the job stops there.
+    /// Validate the expression yourself if it comes from configuration.
     pub fn with_cron(mut self, cron_expr: String) -> Self {
         self.scheduled_at = Self::next_cron_run(&cron_expr);
         self.cron_schedule = Some(cron_expr);
@@ -156,7 +283,11 @@ impl JobWrapper {
         }
     }
 
-    /// Check if job should be retried
+    /// Whether a failed job has attempts left.
+    ///
+    /// `status == Failed && attempts < max_retries`, which is what the
+    /// worker asks before choosing between a retry and the dead letter
+    /// queue.
     pub fn should_retry(&self) -> bool {
         self.status == JobStatus::Failed && self.attempts < self.max_retries
     }

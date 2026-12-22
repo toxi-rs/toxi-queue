@@ -1,29 +1,96 @@
+//! What the queue counts, and which call moves it.
+//!
+//! [`Queue`](crate::Queue) owns a [`StatsTracker`] and nudges it on every
+//! call that moved a job. [`Queue::get_stats`](crate::Queue::get_stats)
+//! takes a [`QueueStats`] snapshot.
+//!
+//! | Call | Effect |
+//! |------|--------|
+//! | `enqueue` | `total_enqueued` +1, `pending_count` +1 |
+//! | `dequeue`, when it returns a job | `pending_count` -1, `running_count` +1 |
+//! | `complete` | `total_processed` +1, `running_count` -1 |
+//! | `fail` returning [`Requeued`](crate::Failure::Requeued) | `total_failed` +1, `running_count` -1, `pending_count` +1 |
+//! | `fail` returning [`DeadLettered`](crate::Failure::DeadLettered) | `total_failed` +1, `running_count` -1, `dead_letter_count` +1 |
+//! | `fail` returning [`Unknown`](crate::Failure::Unknown) | nothing moves |
+//! | `retry` | `total_retried` +1, `running_count` -1, `pending_count` +1 |
+//! | `move_to_dead_letter` | `dead_letter_count` +1, `running_count` -1 |
+//! | `reclaim` returning n | `total_reclaimed` +n, `running_count` -n, `pending_count` +n |
+//! | `clear` | everything back to zero |
+//!
+//! # These are this process's numbers
+//!
+//! They are counted here, by this [`Queue`](crate::Queue), as it makes the
+//! calls. Nothing is read back from the backend. Two processes working one
+//! Postgres queue each see their own half of the traffic, and a `Queue`
+//! constructed fresh starts at zero over a queue that is already full. For
+//! a figure that covers the whole queue, count rows in the backend.
+//!
+//! The three gauges saturate at zero rather than going negative, so they
+//! are a good signal and a poor ledger. A `running_count` that only climbs
+//! means jobs are being handed out and not accounted for, which is the
+//! shape of workers dying mid-job; `total_reclaimed` climbing beside it
+//! confirms it.
+//!
+//! `clear` zeroes `dead_letter_count` along with everything else, while the
+//! dead letter queue itself keeps its contents.
+
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use serde::{Deserialize, Serialize};
 
-/// Job queue statistics
+/// A snapshot of the counters. Five that only climb, three that move both ways.
+///
+/// ```rust
+/// # use std::sync::Arc;
+/// # use serde::{Deserialize, Serialize};
+/// # use toxi_queue::{job::JobWrapper, Job, JobResult, Queue};
+/// # #[derive(Serialize, Deserialize)] struct Ping;
+/// # #[async_trait::async_trait] impl Job for Ping {
+/// #     async fn perform(&self) -> JobResult { Ok(()) }
+/// # }
+/// # #[tokio::main]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let queue = Arc::new(Queue::memory());
+/// queue.enqueue(JobWrapper::new(&Ping)?).await?;
+///
+/// let stats = queue.get_stats().await;
+/// assert_eq!((stats.total_enqueued, stats.pending_count), (1, 0 + 1));
+///
+/// let job = queue.dequeue().await?.expect("a job is waiting");
+/// let stats = queue.get_stats().await;
+/// assert_eq!((stats.pending_count, stats.running_count), (0, 1));
+///
+/// queue.complete(&job.id).await?;
+/// let stats = queue.get_stats().await;
+/// assert_eq!((stats.total_processed, stats.running_count), (1, 0));
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct QueueStats {
-    /// Total number of jobs enqueued
+    /// Counter: calls to `enqueue` that succeeded.
     pub total_enqueued: u64,
-    /// Total number of jobs processed
+    /// Counter: calls to `complete` that succeeded.
     pub total_processed: u64,
-    /// Total number of jobs failed
+    /// Counter: calls to `fail` that moved a job, requeued or retired.
     pub total_failed: u64,
-    /// Total number of jobs retried
+    /// Counter: calls to `retry` that succeeded.
     pub total_retried: u64,
-    /// Total number of jobs returned to pending by a reclaim
+    /// Counter: jobs put back to pending by `reclaim`, summed.
     pub total_reclaimed: u64,
-    /// Current number of pending jobs
+    /// Gauge: enqueued or put back, and not yet handed out.
     pub pending_count: u64,
-    /// Current number of running jobs
+    /// Gauge: handed out by `dequeue` and not yet accounted for.
     pub running_count: u64,
-    /// Current number of dead letter jobs
+    /// Gauge: retired to the dead letter queue.
     pub dead_letter_count: u64,
 }
 
-/// Thread-safe statistics tracker
+/// The counters behind a [`Queue`](crate::Queue), shared and `Clone`.
+///
+/// You rarely touch this directly: `Queue` nudges it for you. It is public
+/// so a backend or a wrapper that moves jobs by some other route can keep
+/// the numbers honest.
 #[derive(Clone)]
 pub struct StatsTracker {
     stats: Arc<RwLock<QueueStats>>,

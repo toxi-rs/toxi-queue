@@ -1,3 +1,33 @@
+//! The [`Worker`]: polls the queue, dispatches through a [`JobRegistry`],
+//! and accounts for what the job did.
+//!
+//! One polling task does this, over and over:
+//!
+//! 1. [`Queue::dequeue`]. Nothing waiting, sleep for the poll interval.
+//! 2. Look the job's name up in the registry.
+//! 3. On a task of its own: decode the payload, read the job's
+//!    [`Job::backoff`] for this attempt, call [`Job::perform`].
+//! 4. Complete it, put it back with that backoff, or retire it.
+//!
+//! Steps 2 and 3 can both fail before `perform` is reached, and both count
+//! as the job failing, with the reason recorded:
+//!
+//! | What happened | The error the job carries |
+//! |---------------|---------------------------|
+//! | Nothing registered under the name | `no job type is registered under "..."` |
+//! | The payload will not decode | `payload does not decode as ...` |
+//! | `perform` returned `Err(e)` | `e.to_string()` |
+//! | `perform` panicked | `panicked: <the panic message>` |
+//! | The task was cancelled | `the job was cancelled before it finished` |
+//!
+//! So a missing `register` call does not quietly succeed and does not
+//! quietly drop the job: it fails, retries, and reaches the dead letter
+//! queue naming the type that had nowhere to go.
+//!
+//! The worker does not call [`Queue::fail`]. It has the decoded job and
+//! the job's own backoff in hand, so it calls [`Queue::retry`] or
+//! [`Queue::move_to_dead_letter`] directly in order to set the retry delay.
+
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -29,10 +59,38 @@ pub const DEFAULT_RECLAIM_AFTER: Duration = Duration::from_secs(15 * 60);
 /// does not. A job that panics is a failure like any other and does not
 /// take the worker down with it.
 ///
-/// ```rust,ignore
-/// let handle = Worker::new(queue).register::<SendEmail>().worker_count(8).spawn();
-/// // ... later
+/// ```rust
+/// use serde::{Deserialize, Serialize};
+/// use std::sync::Arc;
+/// use std::time::Duration;
+/// use toxi_queue::{job::JobWrapper, Job, JobResult, Queue, Worker};
+///
+/// #[derive(Serialize, Deserialize)]
+/// struct SendEmail { to: String }
+///
+/// #[async_trait::async_trait]
+/// impl Job for SendEmail {
+///     async fn perform(&self) -> JobResult { Ok(()) }
+///     fn name() -> &'static str { "send_email" }
+/// }
+///
+/// # #[tokio::main]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let queue = Arc::new(Queue::memory());
+/// queue.enqueue(JobWrapper::new(&SendEmail { to: "a@b.c".into() })?).await?;
+///
+/// let handle = Worker::new(queue.clone())
+///     .register::<SendEmail>()
+///     .worker_count(8)
+///     .poll_interval(Duration::from_millis(20))
+///     .spawn();
+///
+/// tokio::time::sleep(Duration::from_millis(200)).await;
 /// handle.shutdown().await;
+///
+/// assert_eq!(queue.get_stats().await.total_processed, 1);
+/// # Ok(())
+/// # }
 /// ```
 pub struct Worker {
     queue: Arc<Queue>,

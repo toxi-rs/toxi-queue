@@ -1,3 +1,8 @@
+//! The in-process backend. Nothing to run, nothing kept across a restart.
+//!
+//! See [`MemoryBackend`] for the structures, and `docs/backends.md` for how
+//! the three backends compare.
+
 use async_trait::async_trait;
 use chrono::Utc;
 use std::collections::{BinaryHeap, HashMap};
