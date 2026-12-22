@@ -102,7 +102,8 @@ end
 const FAIL: &str = r#"
 local id, err, now, at = ARGV[1], ARGV[2], tonumber(ARGV[3]), ARGV[4]
 local payload = redis.call('HGET', KEYS[5], id)
-if not payload then return 0 end
+-- -1 so the caller can tell a missing job from a requeued one
+if not payload then return -1 end
 
 local attempts = tonumber(redis.call('HGET', KEYS[4], id)) or 0
 local max = 0

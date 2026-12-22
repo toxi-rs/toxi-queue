@@ -42,8 +42,8 @@ pub mod stats;
 
 /// Re-export of [`Job`], [`JobStatus`], [`JobResult`]
 pub use job::{Job, JobStatus, JobResult};
-/// Re-export of [`Queue`], [`QueueBackend`], [`MemoryBackend`]
-pub use queue::{Queue, QueueBackend, MemoryBackend};
+/// Re-export of [`Queue`], [`QueueBackend`], [`Failure`], [`MemoryBackend`]
+pub use queue::{Failure, Queue, QueueBackend, MemoryBackend};
 /// Redis queue backend
 pub mod redis;
 /// Re-export of [`RedisBackend`]

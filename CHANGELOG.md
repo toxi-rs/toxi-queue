@@ -53,6 +53,8 @@ which remains the full documentation hub.
 
 ### Changed
 
+- **Breaking:** `QueueBackend::fail` returns `Failure` rather than `()`, saying whether the job went back to the queue, reached the dead letter queue, or was not in flight at all. The backend is the only thing that knows which of those happened, and with `()` coming back `Queue::fail` could only bump `total_failed`: a queue failed through that path reported `dead_letter_count` of 0 however many jobs it had retired. A job with `max_retries` of 0, failed once, reported 0 dead lettered and now reports 1. An external `impl QueueBackend` has to say which it did.
+
 - `Job::name` is an associated function, `fn name() -> &'static str`, not a method on an instance. A registry has to map a stored name back to a type before it has an instance to ask, so the name cannot depend on one. An `impl Job` that overrides it drops the `&self`. The default is still the path of the type, which moves when the type does, so pin it on any job that can be sitting in a durable queue across a refactor.
 
 - `Worker` dispatches, which is a behaviour change for anyone who was polling it as a no-op loop: it now fails what it cannot run instead of completing it. Register every job type a process is meant to work.

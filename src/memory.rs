@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 use crate::job::{JobStatus, JobWrapper};
-use crate::queue::QueueBackend;
+use crate::queue::{Failure, QueueBackend};
 use crate::Result;
 
 /// In-memory queue backend.
@@ -195,12 +195,12 @@ impl QueueBackend for MemoryBackend {
         Ok(())
     }
 
-    async fn fail(&self, job_id: &str, error: String) -> Result<()> {
+    async fn fail(&self, job_id: &str, error: String) -> Result<Failure> {
         // Same contract as the other backends: count the attempt, retire the
         // job once it is past its limit, otherwise put it back.
         let mut inner = self.inner.lock().await;
         let Some(lease) = inner.in_flight.remove(job_id) else {
-            return Ok(());
+            return Ok(Failure::Unknown);
         };
         let seq = lease.seq;
         let mut job = lease.job;
@@ -211,11 +211,12 @@ impl QueueBackend for MemoryBackend {
             job.status = JobStatus::DeadLetter;
             drop(inner);
             self.dead_letter.lock().await.push(job);
+            Ok(Failure::DeadLettered)
         } else {
             job.status = JobStatus::Pending;
             inner.push(job, seq);
+            Ok(Failure::Requeued)
         }
-        Ok(())
     }
 
     async fn retry(&self, mut job: JobWrapper) -> Result<()> {

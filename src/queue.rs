@@ -7,6 +7,17 @@ use crate::Result;
 
 pub use crate::memory::MemoryBackend;
 
+/// What a backend did with a job it was told had failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    /// Attempts remain, so it is back in the queue.
+    Requeued,
+    /// Out of attempts, so it is in the dead letter queue.
+    DeadLettered,
+    /// No job was in flight under that id. Nothing moved.
+    Unknown,
+}
+
 /// Queue backend trait
 #[async_trait]
 pub trait QueueBackend: Send + Sync {
@@ -16,8 +27,11 @@ pub trait QueueBackend: Send + Sync {
     async fn dequeue(&self) -> Result<Option<JobWrapper>>;
     /// Mark a job as completed
     async fn complete(&self, job_id: &str) -> Result<()>;
-    /// Mark a job as failed
-    async fn fail(&self, job_id: &str, error: String) -> Result<()>;
+    /// Mark a job as failed, and say what became of it.
+    ///
+    /// The backend decides between another attempt and the dead letter
+    /// queue, so it is the only thing that knows which gauge moved.
+    async fn fail(&self, job_id: &str, error: String) -> Result<Failure>;
     /// Retry a job
     async fn retry(&self, job: JobWrapper) -> Result<()>;
     /// Move a job to the dead letter queue
@@ -90,11 +104,15 @@ impl Queue {
         Ok(())
     }
 
-    /// Mark a job as failed
-    pub async fn fail(&self, job_id: &str, error: String) -> Result<()> {
-        self.backend.fail(job_id, error).await?;
-        self.stats.increment_failed().await;
-        Ok(())
+    /// Mark a job as failed, and report whether it is going round again.
+    pub async fn fail(&self, job_id: &str, error: String) -> Result<Failure> {
+        let outcome = self.backend.fail(job_id, error).await?;
+        match outcome {
+            Failure::Requeued => self.stats.failed_requeued().await,
+            Failure::DeadLettered => self.stats.failed_dead_lettered().await,
+            Failure::Unknown => {}
+        }
+        Ok(outcome)
     }
 
     /// Retry a job
@@ -170,6 +188,41 @@ mod tests {
         let dequeued = queue.dequeue().await.unwrap();
 
         assert!(dequeued.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_retired_job_reaches_the_dead_letter_gauge() {
+        let queue = Queue::memory();
+        let mut job = JobWrapper::new(&TestJob { value: 1 }).unwrap();
+        job.max_retries = 0;
+        queue.enqueue(job).await.unwrap();
+        let taken = queue.dequeue().await.unwrap().unwrap();
+
+        let outcome = queue.fail(&taken.id, "nope".into()).await.unwrap();
+
+        assert_eq!(outcome, Failure::DeadLettered);
+        let stats = queue.get_stats().await;
+        assert_eq!(stats.dead_letter_count, 1);
+        assert_eq!(stats.total_failed, 1);
+        assert_eq!(stats.running_count, 0);
+        assert_eq!(stats.pending_count, 0);
+    }
+
+    #[tokio::test]
+    async fn a_failure_with_attempts_left_goes_back_to_pending() {
+        let queue = Queue::memory();
+        let mut job = JobWrapper::new(&TestJob { value: 1 }).unwrap();
+        job.max_retries = 3;
+        queue.enqueue(job).await.unwrap();
+        let taken = queue.dequeue().await.unwrap().unwrap();
+
+        let outcome = queue.fail(&taken.id, "nope".into()).await.unwrap();
+
+        assert_eq!(outcome, Failure::Requeued);
+        let stats = queue.get_stats().await;
+        assert_eq!(stats.dead_letter_count, 0);
+        assert_eq!(stats.pending_count, 1);
+        assert_eq!(stats.running_count, 0);
     }
 
     #[tokio::test]

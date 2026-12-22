@@ -10,6 +10,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 use toxi_queue::job::JobStatus;
+use toxi_queue::Failure;
 
 /// Generate one test per backend for each named behaviour.
 macro_rules! contract {
@@ -169,14 +170,36 @@ async fn a_job_past_its_limit_lands_in_the_dead_letter_queue(f: Fixture) {
         .await
         .unwrap();
 
+    let mut verdicts = Vec::new();
     for _ in 0..8 {
         let Some(j) = f.b().dequeue().await.unwrap() else {
             break;
         };
-        f.b().fail(&j.id, "nope".into())
-            .await
-            .expect("fail must not error");
+        verdicts.push(
+            f.b().fail(&j.id, "nope".into())
+                .await
+                .expect("fail must not error"),
+        );
     }
+
+    // The backend is the only thing that knows which gauge moved, so it
+    // has to say, and every backend has to say the same.
+    assert_eq!(
+        verdicts.last(),
+        Some(&Failure::DeadLettered),
+        "the last failure retired the job: {verdicts:?}"
+    );
+    assert!(
+        verdicts[..verdicts.len() - 1]
+            .iter()
+            .all(|v| *v == Failure::Requeued),
+        "every earlier failure had attempts left: {verdicts:?}"
+    );
+    assert_eq!(
+        f.b().fail("no-such-job", "nope".into()).await.unwrap(),
+        Failure::Unknown,
+        "a job that was never in flight did not move"
+    );
 
     let dead = f.b().list_dead_letter().await.unwrap();
     assert_eq!(

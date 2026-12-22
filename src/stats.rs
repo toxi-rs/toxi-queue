@@ -71,6 +71,24 @@ impl StatsTracker {
         stats.pending_count += 1;
     }
 
+    /// A failed job that has attempts left. It stops running and goes
+    /// back to waiting.
+    pub async fn failed_requeued(&self) {
+        let mut stats = self.stats.write().await;
+        stats.total_failed += 1;
+        stats.running_count = stats.running_count.saturating_sub(1);
+        stats.pending_count += 1;
+    }
+
+    /// A failed job that is out of attempts. It stops running and lands in
+    /// the dead letter queue.
+    pub async fn failed_dead_lettered(&self) {
+        let mut stats = self.stats.write().await;
+        stats.total_failed += 1;
+        stats.running_count = stats.running_count.saturating_sub(1);
+        stats.dead_letter_count += 1;
+    }
+
     /// Increment the dead letter counter
     pub async fn increment_dead_letter(&self) {
         let mut stats = self.stats.write().await;

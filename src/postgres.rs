@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use sqlx::{PgPool, Row};
-use crate::{QueueBackend, job::JobWrapper, Result, QueueError};
+use crate::{Failure, QueueBackend, job::JobWrapper, Result, QueueError};
 
 /// PostgreSQL queue backend
 pub struct PostgresBackend {
@@ -163,7 +163,7 @@ impl QueueBackend for PostgresBackend {
         Ok(())
     }
 
-    async fn fail(&self, job_id: &str, error: String) -> Result<()> {
+    async fn fail(&self, job_id: &str, error: String) -> Result<Failure> {
         // Check if max attempts reached
         let row = sqlx::query(&format!(
             r#"SELECT attempts, max_attempts FROM {} WHERE id = $1"#,
@@ -183,21 +183,21 @@ impl QueueBackend for PostgresBackend {
             if attempts >= max_retries {
                 // Move to dead letter queue
                 self.move_to_dead_letter_with_error(job_id, error).await?;
-
-            } else {
-                // Update status back to pending for retry
-                sqlx::query(&format!(
-                    r#"UPDATE {} SET status = 'pending', updated_at = NOW() WHERE id = $1"#,
-                    self.table_name
-                ))
-                .bind(job_id)
-                .execute(&self.pool)
-                .await
-                .map_err(|e| QueueError::BackendError(e.to_string()))?;
+                return Ok(Failure::DeadLettered);
             }
+            // Update status back to pending for retry
+            sqlx::query(&format!(
+                r#"UPDATE {} SET status = 'pending', updated_at = NOW() WHERE id = $1"#,
+                self.table_name
+            ))
+            .bind(job_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| QueueError::BackendError(e.to_string()))?;
+            return Ok(Failure::Requeued);
         }
 
-        Ok(())
+        Ok(Failure::Unknown)
     }
 
     async fn retry(&self, job: JobWrapper) -> Result<()> {

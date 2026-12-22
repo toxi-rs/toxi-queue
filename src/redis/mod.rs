@@ -3,7 +3,7 @@ use redis::{AsyncCommands, Client, Script};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-use crate::{job::JobWrapper, QueueBackend, QueueError, Result};
+use crate::{job::JobWrapper, Failure, QueueBackend, QueueError, Result};
 
 mod lua;
 
@@ -181,17 +181,22 @@ impl QueueBackend for RedisBackend {
         Ok(())
     }
 
-    async fn fail(&self, job_id: &str, error: String) -> Result<()> {
+    async fn fail(&self, job_id: &str, error: String) -> Result<Failure> {
         // The script decides: past the limit it goes to the dead letter
         // queue carrying the count and the reason, otherwise back to the
         // queue with the failure written to the log beside it.
         let at = chrono::Utc::now().to_rfc3339();
-        self.run(
-            &self.scripts.fail,
-            &[job_id, &error, &now_millis().to_string(), &at],
-        )
-        .await?;
-        Ok(())
+        let verdict = self
+            .run(
+                &self.scripts.fail,
+                &[job_id, &error, &now_millis().to_string(), &at],
+            )
+            .await?;
+        Ok(match verdict {
+            1 => Failure::DeadLettered,
+            0 => Failure::Requeued,
+            _ => Failure::Unknown,
+        })
     }
 
     async fn retry(&self, mut job: JobWrapper) -> Result<()> {

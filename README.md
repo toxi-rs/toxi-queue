@@ -100,6 +100,17 @@ for the reclaim sweep to pick up. `stop()` asks without waiting.
 
 ## Jobs nobody finished
 
+`fail` reports what became of the job, because the backend is the only thing
+that knows whether attempts remained:
+
+```rust
+match queue.fail(&job.id, "upstream timed out".into()).await? {
+    Failure::Requeued => {}     // another attempt is waiting
+    Failure::DeadLettered => {} // out of attempts
+    Failure::Unknown => {}      // nothing was in flight under that id
+}
+```
+
 A job is in flight from the moment `dequeue` hands it out until `complete`,
 `fail`, `retry` or `move_to_dead_letter` accounts for it. A worker that is
 killed, OOMed or redeployed in between leaves it there, and `reclaim` puts it
