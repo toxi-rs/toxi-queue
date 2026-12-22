@@ -17,7 +17,7 @@ toxi = { version = "4", features = ["queue"] }
 ```rust
 use std::sync::Arc;
 use serde::{Deserialize, Serialize};
-use toxi_queue::{job::JobWrapper, Job, JobResult, Queue};
+use toxi_queue::{job::JobWrapper, Job, JobResult, Queue, Worker};
 
 #[derive(Serialize, Deserialize)]
 struct SendEmail {
@@ -35,16 +35,68 @@ impl Job for SendEmail {
 let queue = Arc::new(Queue::memory());
 queue.enqueue(JobWrapper::new(&SendEmail { to: "user@example.com".into() })?).await?;
 
-let job = queue.dequeue().await?.unwrap();
-let payload: SendEmail = serde_json::from_value(job.payload)?;
-payload.perform().await?;
-queue.complete(&job.id).await?;
+// Runs until the process ends, calling SendEmail::perform on what it pulls.
+Worker::new(queue).register::<SendEmail>().start().await;
 ```
 
 A `JobWrapper` carries a priority, an attempt count, an optional
 `scheduled_at` and an optional cron expression. All three backends honour
 priority and release time; `with_cron` computes the next run from the
-expression.
+expression and the worker books the one after that when the job completes.
+
+## Registering job types
+
+A queue holds JSON and a name, not Rust types, so the worker needs to be
+told which type goes with which name. `Job::name` is that name, defaulting
+to the path of the type, and it is written into the wrapper at enqueue time:
+
+```rust
+impl Job for SendEmail {
+    async fn perform(&self) -> JobResult { ... }
+
+    // Pin it, so moving the type does not strand the jobs already queued.
+    fn name() -> &'static str { "send_email" }
+}
+
+let worker = Worker::new(queue).register::<SendEmail>().register::<Resize>();
+```
+
+Register every type a process is meant to work. A job arriving under a name
+nothing is registered for cannot be run, so the worker fails it with that as
+the reason and it spends its retries reaching the dead letter queue.
+
+## Failure, retries and the dead letter queue
+
+The worker accounts for whatever the job did:
+
+- `Ok(())` completes it, and a recurring job is booked for its next run.
+- `Err(e)` puts it back with `Job::backoff(attempt)` of delay while it has
+  attempts left, carrying `e` in `job.error`. `scheduled_at` is a unix
+  second, so a backoff under a second is no wait at all.
+- A panic is a failure like any other. The job runs on a task of its own,
+  so the panic reaches the worker as an error rather than killing the
+  polling loop.
+- Out of attempts, it goes to the dead letter queue with its error and its
+  attempt count, both readable through `list_dead_letter`.
+
+`Job::max_retries` sets the budget, read once at enqueue. An attempt is
+counted when the job is handed out, so `max_retries(2)` means two runs.
+
+## Concurrency and shutdown
+
+`worker_count` is the number of polling tasks, each running one job at a
+time, so it is also the most jobs this process can have in flight.
+`spawn` puts the worker in the background and hands back a handle:
+
+```rust
+let handle = Worker::new(queue).register::<SendEmail>().worker_count(8).spawn();
+// ... on SIGTERM
+handle.shutdown().await;
+```
+
+`shutdown` stops the workers taking new jobs and waits for the ones already
+running to finish and be accounted for, so an orderly stop leaves nothing
+for the reclaim sweep to pick up. `stop()` asks without waiting.
 
 ## Jobs nobody finished
 
@@ -70,16 +122,6 @@ Worker::new(queue).reclaim_after(Duration::from_secs(60 * 60)).start().await;
 `no_reclaim()` turns the sweep off if you reclaim somewhere else. Reclaiming
 does not count an attempt of its own, so a job that keeps outliving its
 workers still runs out of attempts and reaches the dead letter queue.
-
-## Dispatch is yours to write
-
-`Worker` is the part that is not finished. It polls the queue on an interval
-across N tasks, sweeps for abandoned jobs, and marks whatever it pulls
-complete. It does not deserialise the payload and it does not call
-`Job::perform`, so nothing you enqueue runs
-by itself, and the retry, backoff and dead letter paths are methods you call
-rather than policy the worker applies. Match on `job.name` and dispatch it
-yourself, as the example above does, until that lands.
 
 [Docs](https://rust-toxi.dev/docs/toxi-queue) ·
 [Repo](https://github.com/toxi-rs/toxi-queue) ·

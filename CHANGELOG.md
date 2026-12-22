@@ -8,6 +8,18 @@ which remains the full documentation hub.
 
 ### Fixed
 
+- `Worker` ran no jobs. Its loop dequeued, slept 100ms and called `complete`, so `Job::perform` was never reached and every job enqueued was destroyed in silence while the queue reported it processed. Measured with a job whose `perform` sets a flag: `perform() ran: false`, `processed=1`, flag unset, nothing in the dead letter queue. Measured after: `perform() ran: true`, `processed=1`. The worker now deserialises the payload, runs the job through a `JobRegistry`, and accounts for the result: completed on success, put back with its backoff while it has attempts left, moved to the dead letter queue with its error once it does not.
+
+- Nothing downstream of `perform` had ever run either, so all of it is now driven through `Worker` against all three backends in `tests/battletest/worker.rs`: retries, the retry budget, dead lettering with the error and attempt count, retry on panic, priority, scheduled release, the concurrency limit and shutdown mid-job.
+
+- `Job::backoff` was called by nothing. A job could override it and the override had no effect anywhere. The worker reads it from the job it just ran to set the delay before the next attempt.
+
+- `Job::backoff` and `JobWrapper::calculate_backoff` panicked on arithmetic overflow from the fifty-eighth attempt, which `2_u64.pow(58) * 60` is past. A job with a large `max_retries` that kept failing took the worker's task down with it on the way to the dead letter queue. The multiply saturates.
+
+- `Queue::retry` and `Queue::move_to_dead_letter` left `running_count` where it was, so a job that was retried or retired stayed counted as running for the life of the process. With the worker driving those paths a queue of failing jobs showed a `running_count` that only ever climbed. Retrying moves the count back to `pending_count`; dead lettering drops it.
+
+- `PostgresBackend::retry` wrote the caller's `scheduled_at` to the column but left the `payload` column as it was at enqueue, so the wrapper read back out of the row carried a stale release time and no error. Redis and memory store the caller's copy. It writes the payload too.
+
 - `MemoryBackend` counted an attempt twice per delivery, in `dequeue` and again in `fail`, so a job got roughly half the retry budget it asked for. Postgres and Redis count once, in `dequeue`.
 
 - The Redis backend honours `JobWrapper::priority`. It was a plain `LPUSH`/`RPOP` list, so the field was read off the wrapper and thrown away: an urgent job queued behind a thousand routine ones waited for all thousand. Ready jobs are now a sorted set scored on priority, with the order they were enqueued breaking a tie, and the pop is still one atomic claim.
@@ -26,12 +38,24 @@ which remains the full documentation hub.
 
 ### Added
 
+- `JobRegistry`, and `Worker::register::<J>()` over it. A queue holds a name and a blob of JSON, not a Rust type, so a worker needs to be told which type answers to which name before it can run anything. A job arriving under a name nothing is registered for is failed with that as its error rather than quietly completed, and reaches the dead letter queue saying `no job type is registered under "..."`. A worker started with an empty registry says so at warn.
+
+- A job that panics is caught and treated as a failure, so it is retried and eventually dead lettered with `panicked: <message>` as its error. Each job runs on a task of its own, so the panic does not reach the polling loop: measured with a job that panics once then works, the worker ran it again and went on to the next job. The job's `backoff` is read as soon as its payload decodes and kept outside the task, so a job that panics still waits the interval it asked for rather than the default.
+
+- `Worker::spawn` and `WorkerHandle`, with `shutdown` and `stop`. The workers stop taking new jobs and the ones already running are run to the end and accounted for before `shutdown` returns, so an orderly stop strands nothing: measured with a 1.5 second job, shutdown returned after the job finished, with nothing in flight and nothing for a reclaim to find. `start` is unchanged and still runs until the process ends.
+
+- A recurring job is booked for its next run when it completes. `with_cron` set the first release time and nothing ever consulted the expression again, so a job scheduled every second ran exactly once; `JobWrapper::reschedule` existed and was called by nothing. Measured with `* * * * * *` over fifteen seconds: 1 run before, three or more after. An expression with no next run stops and says so instead of requeueing immediately.
+
 - `QueueBackend::reclaim(older_than)`, implemented by all three backends, and `Queue::reclaim` over it. A worker killed mid-job left its row `running` and nothing in the backend could ever see that job again: restarting Postgres under load stranded 8 jobs for good, and every rolling deploy lost whatever was in flight, so the application on top had to reach past the backend with its own SQL to write a reclaimer. A job is in flight from the moment `dequeue` hands it out until `complete`, `fail`, `retry` or `move_to_dead_letter` accounts for it; `reclaim` puts back everything held longer than the window it is given and returns how many moved. It does not count an attempt of its own: the delivery the job was lost on is already counted and the next `dequeue` counts the next one, so a job reclaimed over and over still runs out of attempts and reaches the dead letter queue rather than cycling forever.
 - `Worker` sweeps for abandoned jobs on its own, 15 minutes by default, checking every quarter of that window and at most once a minute. Left to the caller it is the stranded job again for anyone who does not know to ask. `reclaim_after` moves the window, which has to sit above the running time of the slowest job the queue carries, and `no_reclaim` turns the sweep off for a deployment that reclaims elsewhere.
 - `QueueStats::total_reclaimed`, and `Queue::reclaim` moves the same count from `running_count` back to `pending_count`, so a queue that is quietly losing workers shows up in the stats instead of as running jobs that never finish.
 - A partial index on `(priority DESC, COALESCE(scheduled_at, created_at))` over pending rows, created with the table. Without it every `dequeue` was a sequential scan and a sort of the whole table, by every worker, several times a second: 96 ms a poll against a million rows, against 0.07 ms with the index. `dequeue` orders and filters on the same expression so the first index entry under each priority is either due or nothing there is.
 
 ### Changed
+
+- `Job::name` is an associated function, `fn name() -> &'static str`, not a method on an instance. A registry has to map a stored name back to a type before it has an instance to ask, so the name cannot depend on one. An `impl Job` that overrides it drops the `&self`. The default is still the path of the type, which moves when the type does, so pin it on any job that can be sitting in a durable queue across a refactor.
+
+- `Worker` dispatches, which is a behaviour change for anyone who was polling it as a no-op loop: it now fails what it cannot run instead of completing it. Register every job type a process is meant to work.
 
 - `reclaim` is a required method on `QueueBackend`, not one with a default. A default returning `Ok(0)` is exactly the silent job loss the method exists to remove, so a backend outside this crate has to say what it does. Any external `impl QueueBackend` has to add it.
 - The Redis backend holds a dequeued job in an in-flight hash with its lease time in a sorted set, written by the same Lua script as the pop. `dequeue` was a plain `RPOP`, so the job left Redis entirely and a worker that died holding it took the only copy with it, leaving nothing for a reclaimer to find. `complete`, `fail`, `retry`, `move_to_dead_letter` and `reclaim` are scripts as well, so there is no step at which the job is in neither the queue nor the in-flight hash.
