@@ -25,8 +25,8 @@
 //! // Enqueue a job
 //! queue.enqueue(Job::new("send_email", serde_json::json!({"to": "user@example.com"}))).await?;
 //!
-//! // Process jobs with a worker
-//! queue.worker().run().await?;
+//! // Process jobs with a worker that knows how to run them
+//! Worker::new(queue).register::<SendEmail>().start().await;
 //! ```
 
 /// Job types and traits.
@@ -52,8 +52,8 @@ pub use crate::redis::RedisBackend;
 pub mod postgres;
 /// Re-export of [`PostgresBackend`]
 pub use crate::postgres::PostgresBackend;
-/// Re-export of [`Worker`]
-pub use worker::Worker;
+/// Re-export of [`Worker`], [`JobRegistry`], [`WorkerHandle`]
+pub use worker::{JobRegistry, Worker, WorkerHandle};
 /// Re-export of [`QueueStats`], [`StatsTracker`]
 pub use stats::{QueueStats, StatsTracker};
 

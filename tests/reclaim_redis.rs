@@ -24,7 +24,7 @@ impl Job for Probe {
     fn max_retries(&self) -> u32 {
         2
     }
-    fn name(&self) -> &'static str {
+    fn name() -> &'static str {
         "probe"
     }
 }

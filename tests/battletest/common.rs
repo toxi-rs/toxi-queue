@@ -224,7 +224,7 @@ impl Job for Probe {
     fn priority(&self) -> i32 {
         self.prio
     }
-    fn name(&self) -> &'static str {
+    fn name() -> &'static str {
         "probe"
     }
 }

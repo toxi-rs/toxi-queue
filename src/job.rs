@@ -34,9 +34,9 @@ pub trait Job: Send + Sync + Serialize + for<'de> Deserialize<'de> {
         3
     }
     
-    /// Backoff duration for retries
+    /// How long to wait before the next attempt.
     fn backoff(&self, attempt: u32) -> Duration {
-        Duration::from_secs(60 * 2_u64.pow(attempt))
+        exponential(attempt)
     }
     
     /// Job priority (higher = more important)
@@ -44,10 +44,28 @@ pub trait Job: Send + Sync + Serialize + for<'de> Deserialize<'de> {
         0
     }
     
-    /// Job name for identification
-    fn name(&self) -> &'static str {
+    /// The name the job is stored and dispatched under.
+    ///
+    /// It is written into the [`JobWrapper`] at enqueue time and is the key
+    /// a worker's registry looks the type up by, so it has to be stable for
+    /// as long as a job of this type can be sitting in a queue. The default
+    /// is the Rust path of the type, which moves when the type does.
+    fn name() -> &'static str
+    where
+        Self: Sized,
+    {
         std::any::type_name::<Self>()
     }
+}
+
+/// 60s, doubling per attempt, and never a panic: `2^attempt` leaves `u64`
+/// somewhere around the sixtieth retry.
+fn exponential(attempt: u32) -> Duration {
+    let secs = 2_u64
+        .checked_pow(attempt)
+        .and_then(|factor| factor.checked_mul(60))
+        .unwrap_or(u64::MAX);
+    Duration::from_secs(secs)
 }
 
 /// Job wrapper for storage
@@ -87,7 +105,7 @@ impl JobWrapper {
         
         Ok(Self {
             id: uuid::Uuid::new_v4().to_string(),
-            name: job.name().to_string(),
+            name: J::name().to_string(),
             payload,
             status: JobStatus::Pending,
             attempts: 0,
@@ -143,9 +161,9 @@ impl JobWrapper {
         self.status == JobStatus::Failed && self.attempts < self.max_retries
     }
 
-    /// Calculate backoff duration for retry
+    /// The default backoff for this job's current attempt count, for a
+    /// caller that cannot reach the job's own [`Job::backoff`].
     pub fn calculate_backoff(&self) -> Duration {
-        // Exponential backoff: 60s * 2^attempts
-        Duration::from_secs(60 * 2_u64.pow(self.attempts))
+        exponential(self.attempts)
     }
 }
