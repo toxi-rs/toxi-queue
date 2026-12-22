@@ -206,7 +206,7 @@ impl QueueBackend for PostgresBackend {
         // when to stop, and would move the job to the back of its own
         // priority by giving it a new created_at.
         let affected = sqlx::query(&format!(
-            r#"UPDATE {} SET status = 'pending', scheduled_at = $2, updated_at = NOW()
+            r#"UPDATE {} SET status = 'pending', scheduled_at = $2, payload = $3, updated_at = NOW()
                WHERE id = $1"#,
             self.table_name
         ))
@@ -215,6 +215,7 @@ impl QueueBackend for PostgresBackend {
             job.scheduled_at
                 .and_then(|t| chrono::DateTime::<chrono::Utc>::from_timestamp(t, 0)),
         )
+        .bind(serde_json::to_value(&job)?)
         .execute(&self.pool)
         .await
         .map_err(|e| QueueError::BackendError(e.to_string()))?
