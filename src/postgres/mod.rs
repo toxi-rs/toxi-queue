@@ -17,7 +17,10 @@
 //! be bound as a parameter. Pass a literal you control, never anything
 //! derived from user input.
 //!
-//! Table and index layout is in `docs/backends.md`.
+//! Table and index layout is in `docs/backends.md`. Creating them is in
+//! `schema`, which is where the concurrency lives.
+
+mod schema;
 
 use async_trait::async_trait;
 use sqlx::{PgPool, Row};
@@ -34,7 +37,10 @@ impl PostgresBackend {
     /// Open the backend, creating what it needs if it is not there.
     ///
     /// Creates `table_name`, `{table_name}_dlq` and the partial index the
-    /// dequeue reads, all `IF NOT EXISTS`, so it is safe on every boot.
+    /// dequeue reads, so it is safe on every boot, including a boot where
+    /// a dozen other instances are doing the same thing at the same
+    /// moment: the creation is serialised on an advisory lock and the
+    /// callers that lose the race find the tables waiting for them.
     ///
     /// ```rust,no_run
     /// # use std::sync::Arc;
@@ -92,59 +98,13 @@ impl PostgresBackend {
     }
 
     async fn init_tables(&self) -> Result<()> {
-        // Create main queue table
-        sqlx::query(&format!(
-            r#"CREATE TABLE IF NOT EXISTS {} (
-                id TEXT PRIMARY KEY,
-                payload JSONB NOT NULL,
-                priority INTEGER DEFAULT 0,
-                attempts INTEGER DEFAULT 0,
-                max_attempts INTEGER DEFAULT 3,
-                scheduled_at TIMESTAMP WITH TIME ZONE,
-                created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
-                updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
-                status VARCHAR(20) DEFAULT 'pending'
-            )"#,
-            self.table_name
-        ))
-        .execute(&self.pool)
+        schema::create(
+            &self.pool,
+            &self.table_name,
+            &self.dlq_table_name,
+            &self.ready_index_name(),
+        )
         .await
-        .map_err(|e| QueueError::BackendError(e.to_string()))?;
-
-        // Without this every dequeue is a sequential scan and a sort of the
-        // whole table, by every worker, several times a second. Partial on
-        // pending so it holds only the work that is left, and ordered the
-        // way dequeue reads it so the first index entry is the answer.
-        sqlx::query(&format!(
-            r#"CREATE INDEX IF NOT EXISTS {} ON {} (
-                priority DESC, (COALESCE(scheduled_at, created_at)) ASC
-            ) WHERE status = 'pending'"#,
-            self.ready_index_name(),
-            self.table_name
-        ))
-        .execute(&self.pool)
-        .await
-        .map_err(|e| QueueError::BackendError(e.to_string()))?;
-
-        // Create dead letter queue table
-        sqlx::query(&format!(
-            r#"CREATE TABLE IF NOT EXISTS {} (
-                id TEXT PRIMARY KEY,
-                payload JSONB NOT NULL,
-                priority INTEGER DEFAULT 0,
-                attempts INTEGER DEFAULT 0,
-                error TEXT,
-                created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
-                updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
-                status VARCHAR(20) DEFAULT 'dead_letter'
-            )"#,
-            self.dlq_table_name
-        ))
-        .execute(&self.pool)
-        .await
-        .map_err(|e| QueueError::BackendError(e.to_string()))?;
-
-        Ok(())
     }
 }
 

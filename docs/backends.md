@@ -73,7 +73,19 @@ let queue = Queue::new(Arc::new(backend));
 
 `new` creates what it needs if it is not there: the queue table, the dead
 letter table, and the index the dequeue depends on. It is safe to call on
-every boot.
+every boot, and safe to call from a dozen instances booting at the same
+moment, which is what a rolling deploy or an autoscaled group does.
+
+The three statements run in one transaction behind
+`pg_advisory_xact_lock`, keyed on a hash of the table name under a
+namespace of this crate's own. `CREATE TABLE IF NOT EXISTS` reads the
+catalog and then writes to it, and the two are not one step: connections
+arriving together all see nothing there and all go on to create it, and
+the losers come back with a unique violation on
+`pg_class_relname_nsp_index` or `pg_type_typname_nsp_index`. Under the
+lock one caller creates the objects and the rest wait a moment and find
+them waiting, which is the outcome they asked for. The lock is held for
+the length of that transaction and no longer.
 
 ### Tables
 
@@ -164,7 +176,9 @@ built from anything a user supplies.
 `clear()` is `DELETE FROM jobs`. It does not touch `jobs_dlq`.
 
 Connections come from the `sqlx::PgPool` you hand over, so pool sizing is
-yours. Each polling task holds a connection for the length of one dequeue.
+yours. Each polling task holds a connection for the length of one dequeue
+and gives it back. `PostgresBackend::connect` opens a pool of four for a
+caller that wants a queue and not a database handle.
 
 sqlx is built with no default features on the ring TLS backend, so neither
 `aws-lc-sys` nor sqlx's compile time macro machinery is built for it.

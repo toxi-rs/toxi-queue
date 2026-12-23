@@ -4,7 +4,9 @@
 
 use crate::common::{expect, fixture, job, tag_of, wrap, Fixture, Kind, Probe};
 use sqlx::Row;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use toxi_queue::{PostgresBackend, QueueBackend};
 
 async fn pg(slot: &str) -> Option<Fixture> {
     fixture(Kind::Postgres, slot).await
@@ -107,7 +109,6 @@ async fn the_queue_keeps_working_after_the_server_drops_every_connection() {
         eprintln!("SKIP postgres: set TOXI_QUEUE_TEST_DATABASE_URL to run this");
         return;
     };
-    use toxi_queue::QueueBackend;
     b.enqueue(job("before")).await.unwrap();
     // Warm the pool so there are live connections to kill.
     assert!(b.dequeue().await.unwrap().is_some());
@@ -317,4 +318,71 @@ async fn a_job_the_queue_no_longer_holds_is_still_recorded() {
     let dead = f.b().list_dead_letter().await.unwrap();
     assert_eq!(dead.len(), 1, "move_to_dead_letter must not drop the job");
     assert_eq!(dead[0].error.as_deref(), Some("undecodable payload"));
+}
+
+/// Several instances of an application booting against one database at the
+/// same moment, which is what a rolling deploy is.
+#[tokio::test]
+async fn a_whole_deployment_can_boot_at_once() {
+    let Some(url) = Kind::Postgres.url() else { return };
+    expect(
+        Kind::Postgres,
+        "a_whole_deployment_can_boot_at_once",
+        body_concurrent_boot(url),
+    )
+    .await
+}
+
+async fn body_concurrent_boot(url: String) {
+    const BOOTS: usize = 10;
+
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(BOOTS as u32)
+        .acquire_timeout(Duration::from_secs(10))
+        .connect(&url)
+        .await
+        .expect("postgres reachable");
+
+    for round in 0..6 {
+        let table = format!("tq_boot_{}_{round}", std::process::id());
+        for t in [table.clone(), format!("{table}_dlq")] {
+            sqlx::query(&format!("DROP TABLE IF EXISTS {t}"))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+
+        // Nothing staggered. They all hit the catalog together or the race
+        // never opens.
+        let gate = Arc::new(tokio::sync::Barrier::new(BOOTS));
+        let mut booting = Vec::new();
+        for _ in 0..BOOTS {
+            let pool = pool.clone();
+            let table = table.clone();
+            let gate = gate.clone();
+            booting.push(tokio::spawn(async move {
+                gate.wait().await;
+                PostgresBackend::new(pool, &table).await.map(|_| ())
+            }));
+        }
+
+        for b in booting {
+            if let Err(e) = b.await.unwrap() {
+                panic!("round {round}: a boot could not create its tables: {e}");
+            }
+        }
+
+        // The tables have to be usable afterwards, not merely created.
+        let backend = PostgresBackend::new(pool.clone(), &table).await.unwrap();
+        backend.enqueue(job("after the stampede")).await.unwrap();
+        let j = backend.dequeue().await.unwrap().expect("the job back");
+        assert_eq!(tag_of(&j), "after the stampede");
+
+        for t in [table.clone(), format!("{table}_dlq")] {
+            sqlx::query(&format!("DROP TABLE IF EXISTS {t}"))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    }
 }
