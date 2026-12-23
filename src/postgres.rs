@@ -61,6 +61,32 @@ impl PostgresBackend {
         Ok(backend)
     }
 
+    async fn count_with_status(&self, status: &str) -> Result<Option<u64>> {
+        let count: i64 = sqlx::query_scalar(&format!(
+            "SELECT count(*) FROM {} WHERE status = $1",
+            self.table_name
+        ))
+        .bind(status)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| QueueError::BackendError(e.to_string()))?;
+        Ok(Some(count.max(0) as u64))
+    }
+
+    /// Open a pool on `url` and build the backend over it.
+    ///
+    /// For a caller that wants a queue and not a database handle. An
+    /// application with a pool already should pass that to
+    /// [`new`](Self::new) instead of opening a second one.
+    pub async fn connect(url: &str, table_name: &str) -> Result<Self> {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .connect(url)
+            .await
+            .map_err(|e| QueueError::BackendError(e.to_string()))?;
+        Self::new(pool, table_name).await
+    }
+
     fn ready_index_name(&self) -> String {
         format!("{}_ready_idx", self.table_name.replace('.', "_"))
     }
@@ -376,6 +402,14 @@ impl QueueBackend for PostgresBackend {
         .rows_affected();
 
         Ok(moved)
+    }
+
+    async fn count_pending(&self) -> Result<Option<u64>> {
+        self.count_with_status("pending").await
+    }
+
+    async fn count_running(&self) -> Result<Option<u64>> {
+        self.count_with_status("running").await
     }
 
     async fn clear(&self) -> Result<()> {

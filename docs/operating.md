@@ -149,7 +149,9 @@ Two things to hold on to.
 calls.** They are not read back from the backend. Two processes working one
 Postgres queue each see their own half of the traffic, and a `Queue`
 constructed fresh starts at zero over a queue that is already full. For a
-figure that covers the whole queue, count rows in the backend.
+figure that covers the whole queue, ask the store: `Queue::count_pending`
+and `Queue::count_running` count rows or set members rather than calls, so
+they cover every worker and are what a backlog alert should watch.
 
 **The gauges saturate at zero rather than going negative.** A `complete` for
 a job this `Queue` never dequeued leaves `running_count` at 0 rather than

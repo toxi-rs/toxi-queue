@@ -113,6 +113,23 @@ pub trait QueueBackend: Send + Sync {
     async fn reclaim(&self, older_than: Duration) -> Result<u64>;
     /// Clear all jobs from the queue
     async fn clear(&self) -> Result<()>;
+
+    /// How many jobs are waiting to be handed out, counted in the store.
+    ///
+    /// Unlike [`QueueStats`](crate::QueueStats), which counts what this
+    /// process did, this is the whole queue however many workers are on
+    /// it, which is what an operator looking at a backlog wants. `None`
+    /// means the backend does not offer the count, which is the default
+    /// so that an implementation outside this crate need not grow one.
+    async fn count_pending(&self) -> Result<Option<u64>> {
+        Ok(None)
+    }
+
+    /// How many jobs are in flight, counted in the store. See
+    /// [`count_pending`](Self::count_pending).
+    async fn count_running(&self) -> Result<Option<u64>> {
+        Ok(None)
+    }
 }
 
 /// A queue: a backend, plus the counters that follow the work through it.
@@ -230,6 +247,18 @@ impl Queue {
     /// Get current queue statistics
     pub async fn get_stats(&self) -> crate::stats::QueueStats {
         self.stats.get_stats().await
+    }
+
+    /// Jobs waiting in the store, across every process on this queue.
+    /// See [`QueueBackend::count_pending`].
+    pub async fn count_pending(&self) -> Result<Option<u64>> {
+        self.backend.count_pending().await
+    }
+
+    /// Jobs in flight in the store, across every process on this queue.
+    /// See [`QueueBackend::count_running`].
+    pub async fn count_running(&self) -> Result<Option<u64>> {
+        self.backend.count_running().await
     }
 }
 

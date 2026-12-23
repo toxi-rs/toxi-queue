@@ -23,7 +23,9 @@
 //! calls. Nothing is read back from the backend. Two processes working one
 //! Postgres queue each see their own half of the traffic, and a `Queue`
 //! constructed fresh starts at zero over a queue that is already full. For
-//! a figure that covers the whole queue, count rows in the backend.
+//! a figure that covers the whole queue, ask the store:
+//! [`Queue::count_pending`](crate::Queue::count_pending) and
+//! [`Queue::count_running`](crate::Queue::count_running).
 //!
 //! The three gauges saturate at zero rather than going negative, so they
 //! are a good signal and a poor ledger. A `running_count` that only climbs

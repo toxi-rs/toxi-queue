@@ -331,6 +331,24 @@ impl QueueBackend for RedisBackend {
         Ok(moved.max(0) as u64)
     }
 
+    // Due and not due are two sorted sets; a backlog is both.
+    async fn count_pending(&self) -> Result<Option<u64>> {
+        let mut conn = self.conn().await?;
+        let ready: u64 = conn
+            .zcard(&self.queue_key)
+            .await
+            .map_err(|e| QueueError::BackendError(e.to_string()))?;
+        let scheduled: u64 = conn
+            .zcard(&self.scheduled_key)
+            .await
+            .map_err(|e| QueueError::BackendError(e.to_string()))?;
+        Ok(Some(ready + scheduled))
+    }
+
+    async fn count_running(&self) -> Result<Option<u64>> {
+        Ok(Some(self.in_flight_count().await?))
+    }
+
     async fn clear(&self) -> Result<()> {
         let mut conn = self.conn().await?;
         let _: () = conn

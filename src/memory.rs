@@ -286,6 +286,15 @@ impl QueueBackend for MemoryBackend {
         Ok(count)
     }
 
+    async fn count_pending(&self) -> Result<Option<u64>> {
+        let inner = self.inner.lock().await;
+        Ok(Some((inner.ready.len() + inner.delayed.len()) as u64))
+    }
+
+    async fn count_running(&self) -> Result<Option<u64>> {
+        Ok(Some(self.inner.lock().await.in_flight.len() as u64))
+    }
+
     async fn clear(&self) -> Result<()> {
         let mut inner = self.inner.lock().await;
         inner.ready.clear();

@@ -65,6 +65,7 @@ fn short(name: &str, kind: Kind) -> String {
 }
 
 contract!(
+    the_store_counts_what_is_waiting_and_what_is_in_flight,
     an_enqueued_job_comes_back_out,
     a_completed_job_does_not_come_back,
     the_queue_runs_dry_rather_than_repeating_itself,
@@ -329,4 +330,23 @@ async fn two_workers_never_get_the_same_job(f: Fixture) {
         unique.len()
     );
     assert_eq!(unique.len(), JOBS, "and between them they must get all of it");
+}
+
+/// The counts come from the store, not from this process's gauges, so a
+/// handle freshly opened over a busy queue reads the real backlog.
+async fn the_store_counts_what_is_waiting_and_what_is_in_flight(f: Fixture) {
+    assert_eq!(f.b().count_pending().await.unwrap(), Some(0));
+    assert_eq!(f.b().count_running().await.unwrap(), Some(0));
+
+    for i in 0..3 {
+        f.b().enqueue(job(&format!("j{i}"))).await.unwrap();
+    }
+    assert_eq!(f.b().count_pending().await.unwrap(), Some(3));
+
+    let taken = f.b().dequeue().await.unwrap().expect("a job");
+    assert_eq!(f.b().count_pending().await.unwrap(), Some(2));
+    assert_eq!(f.b().count_running().await.unwrap(), Some(1));
+
+    f.b().complete(&taken.id).await.unwrap();
+    assert_eq!(f.b().count_running().await.unwrap(), Some(0));
 }
