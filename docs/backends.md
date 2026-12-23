@@ -196,7 +196,7 @@ Nine, all derived from the key you passed:
 | `jobs_attempts`  | Hash       | id to its attempt count                          |
 | `jobs_seq`       | Counter    | `INCR`ed to order jobs of equal priority         |
 | `jobs_dlq`       | List       | Dead letter entries                              |
-| `jobs_failed`    | List       | A note per failure that went back on the queue   |
+| `jobs_failed`    | List       | A note per failure that went back on the queue, capped |
 
 The member format in the two sorted sets is `<20 digit zero padded
 sequence>:<id>`. Redis orders equal scores lexicographically, so the zero
@@ -258,13 +258,17 @@ from `jobs_attempts` so the job starts its budget over.
 ### Operational notes
 
 `clear()` deletes the ready set, the scheduled set, the payloads, the
-in-flight hash, the leases, the attempts and the sequence counter. It leaves
-`jobs_dlq` and `jobs_failed` alone.
+in-flight hash, the leases, the attempts, the sequence counter and
+`jobs_failed`. It leaves `jobs_dlq` alone.
 
-`jobs_failed` is append only. A line goes on it every time a failure is put
-back on the queue, and nothing in this crate reads it or trims it, so on a
-queue with a high failure rate it grows without bound. If you are not using
-it, `DEL` it on a schedule, or `LTRIM` it to a length you want to keep.
+`jobs_failed` holds a line per failure that went back on the queue, newest
+first. It is the only record of an attempt that was retried, since
+`jobs_dlq` only ever sees the last one, so it is written by default and
+capped instead of dropped: the `fail` script `LTRIM`s it in the same call
+that pushes to it, which is why the cap holds between two failures and not
+only on a sweep. 1000 entries by default, and
+`RedisBackend::failure_log_len` sets the cap, with 0 for a queue that would
+rather not carry the log at all.
 
 The key you name is a sorted set. A queue left over from before 4.0.0 is a
 plain list under that name, and the backend will not read it, so drain the

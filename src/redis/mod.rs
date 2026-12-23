@@ -44,8 +44,12 @@ pub struct RedisBackend {
     payloads_key: String,
     scheduled_key: String,
     seq_key: String,
+    failure_log_len: usize,
     scripts: Scripts,
 }
+
+/// How many entries the failure log keeps by default.
+pub const DEFAULT_FAILURE_LOG_LEN: usize = 1000;
 
 /// A dead letter entry: the wrapper exactly as it was enqueued, with the
 /// two things that happened to it afterwards beside it. The job is stored
@@ -88,8 +92,30 @@ impl RedisBackend {
             payloads_key: format!("{}_payloads", queue_key),
             scheduled_key: format!("{}_scheduled", queue_key),
             seq_key: format!("{}_seq", queue_key),
+            failure_log_len: DEFAULT_FAILURE_LOG_LEN,
             scripts: Scripts::new(),
         })
+    }
+
+    /// How many entries the failure log keeps. Zero stops writing it.
+    ///
+    /// Every failure that goes back on the queue is noted in
+    /// `<queue>_failed`, which is the only record of an attempt that was
+    /// retried, since the dead letter queue only ever sees the last one.
+    /// Nothing in this crate reads the log, so it is capped at
+    /// [`DEFAULT_FAILURE_LOG_LEN`] and the oldest entries fall off the end.
+    ///
+    /// ```rust,no_run
+    /// # use toxi_queue::RedisBackend;
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let quiet = RedisBackend::new("redis://127.0.0.1/", "jobs")?.failure_log_len(0);
+    /// # let _ = quiet;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn failure_log_len(mut self, entries: usize) -> Self {
+        self.failure_log_len = entries;
+        self
     }
 
     async fn conn(&self) -> Result<redis::aio::MultiplexedConnection> {
@@ -215,7 +241,13 @@ impl QueueBackend for RedisBackend {
         let verdict = self
             .run(
                 &self.scripts.fail,
-                &[job_id, &error, &now_millis().to_string(), &at],
+                &[
+                    job_id,
+                    &error,
+                    &now_millis().to_string(),
+                    &at,
+                    &self.failure_log_len.to_string(),
+                ],
             )
             .await?;
         Ok(match verdict {
@@ -310,6 +342,7 @@ impl QueueBackend for RedisBackend {
                 self.leases_key.as_str(),
                 self.attempts_key.as_str(),
                 self.seq_key.as_str(),
+                self.failed_key.as_str(),
             ])
             .await
             .map_err(|e| QueueError::BackendError(e.to_string()))?;

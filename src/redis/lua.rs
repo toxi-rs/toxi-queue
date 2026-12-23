@@ -99,8 +99,10 @@ end
 
 /// Count the attempt against the limit the job carries, and either retire
 /// it or put it back where it was. Returns 1 if it was retired.
+///
+/// `ARGV[5]` caps the failure log, and 0 turns it off.
 const FAIL: &str = r#"
-local id, err, now, at = ARGV[1], ARGV[2], tonumber(ARGV[3]), ARGV[4]
+local id, err, now, at, cap = ARGV[1], ARGV[2], tonumber(ARGV[3]), ARGV[4], tonumber(ARGV[5])
 local payload = redis.call('HGET', KEYS[5], id)
 -- -1 so the caller can tell a missing job from a requeued one
 if not payload then return -1 end
@@ -124,10 +126,15 @@ end
 local member = redis.call('HGET', KEYS[2], id)
 redis.call('HDEL', KEYS[2], id)
 redis.call('ZREM', KEYS[3], id)
-redis.call('LPUSH', KEYS[9],
-  '{"job_id":' .. cjson.encode(id) ..
-  ',"error":' .. cjson.encode(err) ..
-  ',"failed_at":' .. cjson.encode(at) .. '}')
+-- Trimmed in the same call that writes it, so the log cannot outgrow the
+-- cap even between two failures.
+if cap > 0 then
+  redis.call('LPUSH', KEYS[9],
+    '{"job_id":' .. cjson.encode(id) ..
+    ',"error":' .. cjson.encode(err) ..
+    ',"failed_at":' .. cjson.encode(at) .. '}')
+  redis.call('LTRIM', KEYS[9], 0, cap - 1)
+end
 place(member or member_for(id), payload, now)
 return 0
 "#;

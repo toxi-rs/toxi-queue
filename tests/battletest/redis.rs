@@ -200,3 +200,58 @@ async fn a_long_run_of_equal_priority_keeps_its_order() {
     let want: Vec<String> = (0..N).map(|i| format!("j{i}")).collect();
     assert_eq!(seen, want);
 }
+
+/// The failure log is the only record of an attempt that was retried, so
+/// it is kept, but a queue with a high failure rate must not grow Redis
+/// without bound.
+#[tokio::test]
+async fn the_failure_log_stops_at_its_cap() {
+    let Some(f) = rd("rd_faillog").await else { return };
+    use toxi_queue::{QueueBackend, RedisBackend};
+
+    const CAP: usize = 16;
+    let backend = RedisBackend::new(&Kind::Redis.url().unwrap(), &f.slot)
+        .unwrap()
+        .failure_log_len(CAP);
+
+    let mut wrapper = job("flaky");
+    wrapper.max_retries = 10_000;
+    backend.enqueue(wrapper).await.unwrap();
+
+    for _ in 0..(CAP * 5) {
+        let taken = backend.dequeue().await.unwrap().expect("the job comes back");
+        backend.fail(&taken.id, "boom".into()).await.unwrap();
+    }
+
+    let mut conn = f.conn().await;
+    let key = format!("{}_failed", f.slot);
+    let len: usize = conn.llen(&key).await.unwrap();
+    assert_eq!(len, CAP, "{} failures left {len} entries behind", CAP * 5);
+
+    backend.clear().await.unwrap();
+    let after: usize = conn.llen(&key).await.unwrap();
+    assert_eq!(after, 0, "clear() leaves the failure log behind");
+}
+
+#[tokio::test]
+async fn a_zero_cap_writes_no_failure_log_at_all() {
+    let Some(f) = rd("rd_nofaillog").await else { return };
+    use toxi_queue::{QueueBackend, RedisBackend};
+
+    let backend = RedisBackend::new(&Kind::Redis.url().unwrap(), &f.slot)
+        .unwrap()
+        .failure_log_len(0);
+
+    let mut wrapper = job("flaky");
+    wrapper.max_retries = 10;
+    backend.enqueue(wrapper).await.unwrap();
+
+    for _ in 0..5 {
+        let taken = backend.dequeue().await.unwrap().expect("the job comes back");
+        backend.fail(&taken.id, "boom".into()).await.unwrap();
+    }
+
+    let mut conn = f.conn().await;
+    let len: usize = conn.llen(format!("{}_failed", f.slot)).await.unwrap();
+    assert_eq!(len, 0);
+}
