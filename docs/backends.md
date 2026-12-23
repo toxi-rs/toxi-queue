@@ -274,8 +274,14 @@ The key you name is a sorted set. A queue left over from before 4.0.0 is a
 plain list under that name, and the backend will not read it, so drain the
 old queue before upgrading rather than pointing a new worker at it.
 
-Connections are multiplexed: the backend opens one per call through
-`get_multiplexed_async_connection`, which shares a socket.
+The backend holds one connection for its lifetime, opened on the first
+operation and multiplexed from there, so an enqueue is a round trip and
+not a round trip behind a TCP connect and a handshake. It is a
+`redis::aio::ConnectionManager`, which reopens the socket on its own after
+the server drops it: the first call after a `CLIENT KILL` may fail and the
+next one goes through. A connection that cannot be opened at all is not
+cached, so the backend keeps trying rather than being dead for the life of
+the process.
 
 ## Testing against the real thing
 

@@ -10,6 +10,7 @@
 //! the old queue rather than pointing a new worker at it.
 
 use async_trait::async_trait;
+use redis::aio::ConnectionManager;
 use redis::{AsyncCommands, Client, Script};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -35,6 +36,8 @@ use lua::Scripts;
 /// it goes back to the place in the queue it was taken from.
 pub struct RedisBackend {
     client: Client,
+    /// One connection for the life of the backend, opened on first use.
+    conn: tokio::sync::OnceCell<ConnectionManager>,
     queue_key: String,
     dlq_key: String,
     failed_key: String,
@@ -62,7 +65,8 @@ struct DeadEntry {
 }
 
 impl RedisBackend {
-    /// Open the backend. Nothing is contacted until the first operation.
+    /// Open the backend. Nothing is contacted until the first operation,
+    /// which opens the one connection the backend then keeps.
     ///
     /// `queue_key` names the ready sorted set; eight more keys are derived
     /// from it by suffix, listed in `docs/backends.md`. Two backends with
@@ -83,6 +87,7 @@ impl RedisBackend {
 
         Ok(Self {
             client,
+            conn: tokio::sync::OnceCell::new(),
             queue_key: queue_key.to_string(),
             dlq_key: format!("{}_dlq", queue_key),
             failed_key: format!("{}_failed", queue_key),
@@ -118,11 +123,29 @@ impl RedisBackend {
         self
     }
 
-    async fn conn(&self) -> Result<redis::aio::MultiplexedConnection> {
-        self.client
-            .get_multiplexed_async_connection()
+    /// The backend's connection, opened the first time anything asks.
+    ///
+    /// `get_multiplexed_async_connection` builds a new connection every
+    /// call, socket, handshake and driver task included, so calling it per
+    /// operation puts a TCP connect in front of every enqueue and every
+    /// dequeue and leaves the server a connect storm to absorb. One
+    /// connection is held instead and multiplexed, which is what it is
+    /// for. A `ConnectionManager` rather than the connection itself
+    /// because it reconnects on its own after the server drops it, which
+    /// a held connection would not.
+    ///
+    /// Cheap to clone: the clones are handles on the one socket.
+    async fn conn(&self) -> Result<ConnectionManager> {
+        // A failed open leaves the cell empty, so the next call tries again
+        // rather than the backend being dead for the life of the process.
+        self.conn
+            .get_or_try_init(|| async {
+                ConnectionManager::new(self.client.clone())
+                    .await
+                    .map_err(|e| QueueError::BackendError(e.to_string()))
+            })
             .await
-            .map_err(|e| QueueError::BackendError(e.to_string()))
+            .cloned()
     }
 
     fn keys<'a>(&'a self, script: &'a Script) -> redis::ScriptInvocation<'a> {
