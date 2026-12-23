@@ -122,7 +122,9 @@ async fn reclaiming_does_not_add_an_attempt_of_its_own() {
 
 #[tokio::test]
 async fn a_job_reclaimed_over_and_over_still_reaches_the_dead_letter_queue() {
-    let Some((b, _pool)) = backend("tq_reclaim_dlq").await else {
+    // Not tq_reclaim_dlq: that is the dead letter table tq_reclaim already
+    // owns, and the two tests then create and drop it underneath each other.
+    let Some((b, _pool)) = backend("tq_reclaim_deadletter").await else {
         return;
     };
     b.enqueue(probe("doomed")).await.unwrap();
