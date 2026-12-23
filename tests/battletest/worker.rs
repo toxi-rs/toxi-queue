@@ -312,8 +312,9 @@ async fn a_cron_job_comes_back_round(f: Fixture) {
     // Every second, so a handful of runs fit inside the test.
     let wrapper = JobWrapper::new(&Flag::new(&tag))
         .unwrap()
-        .with_cron("* * * * * *".to_string());
-    assert!(wrapper.scheduled_at.is_some(), "the expression parses");
+        .with_cron("* * * * * *".to_string())
+        .expect("the expression parses");
+    assert!(wrapper.scheduled_at.is_some());
     queue.enqueue(wrapper).await.unwrap();
 
     let handle = worker(&queue, 1);

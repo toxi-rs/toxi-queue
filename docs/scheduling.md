@@ -53,7 +53,7 @@ run from the same expression and enqueues it:
 # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 let queue = Arc::new(Queue::memory());
 // second minute hour day-of-month month day-of-week, so: 02:30 every day.
-let nightly = JobWrapper::new(&Nightly)?.with_cron("0 30 2 * * *".to_string());
+let nightly = JobWrapper::new(&Nightly)?.with_cron("0 30 2 * * *".to_string())?;
 assert!(nightly.scheduled_at.is_some());
 queue.enqueue(nightly).await?;
 # Ok(())
@@ -73,8 +73,26 @@ reschedule: it retries, and if it exhausts its attempts it dead letters and
 the series stops. There is no separate scheduler process keeping the
 sequence alive.
 
-An expression that will not parse does not raise an error at `with_cron`.
-`scheduled_at` is left unset, so the job runs at once, and when it completes
-the worker finds no next run, logs that the job stops here, and does not
-enqueue anything further. Validate the expression yourself if it comes from
-configuration.
+An expression that will not parse is a `QueueError::InvalidCron` from
+`with_cron`, naming the expression and what the parser made of it, so a
+typo from a configuration file is caught where it is given:
+
+```rust
+# use serde::{Deserialize, Serialize};
+# use toxi_queue::{job::JobWrapper, Job, JobResult, QueueError};
+# #[derive(Serialize, Deserialize)] struct Nightly;
+# #[async_trait::async_trait] impl Job for Nightly {
+#     async fn perform(&self) -> JobResult { Ok(()) }
+# }
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+// Five fields, the crontab habit. This one needs six.
+let err = JobWrapper::new(&Nightly)?.with_cron("30 2 * * *".to_string());
+assert!(matches!(err, Err(QueueError::InvalidCron(_, _))));
+# Ok(())
+# }
+```
+
+An expression that parses but has no occurrence left in it is a different
+case and not an error. `scheduled_at` is left unset, so the job runs at
+once, and when it completes the worker finds no next run, logs that the job
+stops here, and does not enqueue anything further.

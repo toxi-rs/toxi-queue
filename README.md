@@ -294,7 +294,8 @@ for dead in queue.list_dead_letter().await? {
 enqueues the job again, so it gets its whole budget back.
 
 `Queue::clear` empties the queue. It does not empty the dead letter queue,
-on any backend.
+on any backend, and so it leaves `dead_letter_count` standing while the
+rest of the counters go back to zero.
 
 ## Panics
 
@@ -424,15 +425,16 @@ backends, at a resolution of one second.
 let in_an_hour = JobWrapper::new(&Nightly)?.with_delay(Duration::from_secs(3600));
 
 // Six fields, not five: second minute hour day-of-month month day-of-week.
-let daily = JobWrapper::new(&Nightly)?.with_cron("0 30 2 * * *".to_string());
+let daily = JobWrapper::new(&Nightly)?.with_cron("0 30 2 * * *".to_string())?;
 # let _ = (in_an_hour, daily);
 # Ok(())
 # }
 ```
 
 A recurring job only recurs if a worker completes it, and an expression
-that will not parse is not reported at `with_cron`. Both of those, and the
-field layout, are in [docs/scheduling.md](docs/scheduling.md).
+that will not parse is a `QueueError::InvalidCron` from `with_cron`. Both
+of those, and the field layout, are in
+[docs/scheduling.md](docs/scheduling.md).
 
 ## Choosing a backend
 

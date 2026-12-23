@@ -132,6 +132,10 @@ pub enum QueueError {
     /// Queue is at capacity
     #[error("Queue full")]
     QueueFull,
+
+    /// A cron expression that will not parse
+    #[error("Invalid cron expression {0:?}: {1}")]
+    InvalidCron(String, String),
     
     /// Backend-specific error
     #[error("Backend error: {0}")]

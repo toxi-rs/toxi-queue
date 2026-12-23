@@ -177,8 +177,10 @@ fn exponential(attempt: u32) -> Duration {
 /// assert!(later.scheduled_at.is_some());
 ///
 /// // second minute hour day-of-month month day-of-week: 02:30 daily, UTC.
-/// let daily = JobWrapper::new(&Nightly)?.with_cron("0 30 2 * * *".to_string());
+/// let daily = JobWrapper::new(&Nightly)?.with_cron("0 30 2 * * *".to_string())?;
 /// assert!(daily.scheduled_at.is_some());
+///
+/// assert!(JobWrapper::new(&Nightly)?.with_cron("every tuesday".to_string()).is_err());
 /// # Ok(())
 /// # }
 /// ```
@@ -250,14 +252,23 @@ impl JobWrapper {
     /// recurring job only recurs if something completes it: a job that
     /// fails retries, and if it exhausts its attempts the series stops.
     ///
-    /// An expression that will not parse is not reported here. It leaves
-    /// `scheduled_at` unset, so the job runs at once, and when it completes
-    /// the worker finds no next run and logs that the job stops there.
-    /// Validate the expression yourself if it comes from configuration.
-    pub fn with_cron(mut self, cron_expr: String) -> Self {
+    /// An expression that will not parse is a
+    /// [`QueueError::InvalidCron`](crate::QueueError::InvalidCron), so a
+    /// typo is caught here rather than becoming a job that runs once.
+    ///
+    /// An expression that parses but has no run left in it is not an
+    /// error: `scheduled_at` is left unset and the job runs at once, which
+    /// is what a schedule whose last occurrence is behind us means.
+    pub fn with_cron(mut self, cron_expr: String) -> Result<Self> {
+        use cron::Schedule;
+        use std::str::FromStr;
+
+        Schedule::from_str(&cron_expr)
+            .map_err(|e| crate::QueueError::InvalidCron(cron_expr.clone(), e.to_string()))?;
+
         self.scheduled_at = Self::next_cron_run(&cron_expr);
         self.cron_schedule = Some(cron_expr);
-        self
+        Ok(self)
     }
 
     /// Calculate next run time from cron expression
@@ -296,5 +307,54 @@ impl JobWrapper {
     /// caller that cannot reach the job's own [`Job::backoff`].
     pub fn calculate_backoff(&self) -> Duration {
         exponential(self.attempts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Serialize, Deserialize)]
+    struct Nightly;
+
+    #[async_trait]
+    impl Job for Nightly {
+        async fn perform(&self) -> JobResult {
+            Ok(())
+        }
+        fn name() -> &'static str {
+            "nightly"
+        }
+    }
+
+    #[test]
+    fn a_cron_expression_that_parses_sets_the_first_release() {
+        let job = JobWrapper::new(&Nightly)
+            .unwrap()
+            .with_cron("0 30 2 * * *".to_string())
+            .unwrap();
+
+        assert!(job.scheduled_at.is_some());
+        assert_eq!(job.cron_schedule.as_deref(), Some("0 30 2 * * *"));
+    }
+
+    #[test]
+    fn a_typo_in_a_cron_expression_is_an_error() {
+        let err = JobWrapper::new(&Nightly)
+            .unwrap()
+            .with_cron("every tuesday".to_string())
+            .expect_err("a typo does not make a schedule");
+
+        assert!(matches!(err, crate::QueueError::InvalidCron(expr, _) if expr == "every tuesday"));
+    }
+
+    // Five fields is the crontab habit, and the one typo worth naming.
+    #[test]
+    fn a_five_field_expression_is_an_error() {
+        assert!(JobWrapper::new(&Nightly)
+            .unwrap()
+            .with_cron("30 2 * * *".to_string())
+            .is_err());
     }
 }
