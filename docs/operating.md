@@ -141,7 +141,7 @@ Which call moves which:
 | `retry`                            | `total_retried` +1, `running_count` -1, `pending_count` +1 |
 | `move_to_dead_letter`              | `dead_letter_count` +1, `running_count` -1             |
 | `reclaim` returning n              | `total_reclaimed` +n, `running_count` -n, `pending_count` +n |
-| `clear`                            | everything back to zero                                |
+| `clear`                            | everything back to zero but `dead_letter_count`        |
 
 Two things to hold on to.
 
@@ -158,5 +158,6 @@ underflowing. So the gauges are a good signal and a poor ledger: a
 accounted for, which is the shape of workers dying mid-job, and
 `total_reclaimed` climbing beside it confirms it.
 
-Note that `clear` zeroes `dead_letter_count` along with everything else,
-while the dead letter queue itself keeps its contents.
+Note that `clear` leaves `dead_letter_count` where it is, because it
+leaves the dead letter queue itself where it is. Everything else goes back
+to zero.

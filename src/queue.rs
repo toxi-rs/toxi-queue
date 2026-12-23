@@ -217,10 +217,13 @@ impl Queue {
         Ok(moved)
     }
 
-    /// Clear all jobs from the queue
+    /// Clear all jobs from the queue.
+    ///
+    /// The dead letter queue is not cleared, so `dead_letter_count` is
+    /// carried over and the rest of the counters go back to zero.
     pub async fn clear(&self) -> Result<()> {
         self.backend.clear().await?;
-        self.stats.reset().await;
+        self.stats.reset_cleared().await;
         Ok(())
     }
 
@@ -292,6 +295,24 @@ mod tests {
         assert_eq!(stats.dead_letter_count, 0);
         assert_eq!(stats.pending_count, 1);
         assert_eq!(stats.running_count, 0);
+    }
+
+    #[tokio::test]
+    async fn clear_leaves_the_dead_letter_gauge_where_the_store_is() {
+        let queue = Queue::memory();
+        let mut job = JobWrapper::new(&TestJob { value: 1 }).unwrap();
+        job.max_retries = 0;
+        queue.enqueue(job).await.unwrap();
+        let taken = queue.dequeue().await.unwrap().unwrap();
+        queue.fail(&taken.id, "nope".into()).await.unwrap();
+
+        queue.clear().await.unwrap();
+
+        let stats = queue.get_stats().await;
+        assert_eq!(queue.list_dead_letter().await.unwrap().len(), 1);
+        assert_eq!(stats.dead_letter_count, 1);
+        assert_eq!((stats.pending_count, stats.running_count), (0, 0));
+        assert_eq!(stats.total_enqueued, 0);
     }
 
     #[tokio::test]

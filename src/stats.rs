@@ -15,7 +15,7 @@
 //! | `retry` | `total_retried` +1, `running_count` -1, `pending_count` +1 |
 //! | `move_to_dead_letter` | `dead_letter_count` +1, `running_count` -1 |
 //! | `reclaim` returning n | `total_reclaimed` +n, `running_count` -n, `pending_count` +n |
-//! | `clear` | everything back to zero |
+//! | `clear` | everything back to zero but `dead_letter_count` |
 //!
 //! # These are this process's numbers
 //!
@@ -31,8 +31,8 @@
 //! shape of workers dying mid-job; `total_reclaimed` climbing beside it
 //! confirms it.
 //!
-//! `clear` zeroes `dead_letter_count` along with everything else, while the
-//! dead letter queue itself keeps its contents.
+//! `clear` empties the queue and leaves the dead letter queue alone, so it
+//! leaves `dead_letter_count` alone too and zeroes the rest.
 
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -192,6 +192,17 @@ impl StatsTracker {
     pub async fn reset(&self) {
         let mut stats = self.stats.write().await;
         *stats = QueueStats::default();
+    }
+
+    /// Reset everything a [`Queue::clear`](crate::Queue::clear) emptied.
+    ///
+    /// Clearing does not touch the dead letter queue, so the gauge over it
+    /// is carried across rather than zeroed with the rest.
+    pub async fn reset_cleared(&self) {
+        let mut stats = self.stats.write().await;
+        let dead_lettered = stats.dead_letter_count;
+        *stats = QueueStats::default();
+        stats.dead_letter_count = dead_lettered;
     }
 }
 
