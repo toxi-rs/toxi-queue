@@ -264,7 +264,7 @@ let daily = JobWrapper::new(&Nightly)?.with_cron("0 30 2 * * *".to_string())?;
 ```
 
 A recurring job schedules its next run when a worker completes it. Times
-are UTC. See [docs/scheduling.md](docs/scheduling.md).
+are UTC. See [docs/scheduling.md](https://github.com/toxi-rs/toxi-queue/blob/main/docs/scheduling.md).
 
 ## Backends
 
@@ -304,11 +304,11 @@ already run it. Use Redis for high job volume.
 
 ## More
 
-- [docs/scheduling.md](docs/scheduling.md): delays and cron.
-- [docs/operating.md](docs/operating.md): recovering jobs from crashed
+- [docs/scheduling.md](https://github.com/toxi-rs/toxi-queue/blob/main/docs/scheduling.md): delays and cron.
+- [docs/operating.md](https://github.com/toxi-rs/toxi-queue/blob/main/docs/operating.md): recovering jobs from crashed
   workers, and what each statistic means.
-- [docs/backends.md](docs/backends.md): how each backend stores jobs.
-- [docs/writing-a-backend.md](docs/writing-a-backend.md): implement
+- [docs/backends.md](https://github.com/toxi-rs/toxi-queue/blob/main/docs/backends.md): how each backend stores jobs.
+- [docs/writing-a-backend.md](https://github.com/toxi-rs/toxi-queue/blob/main/docs/writing-a-backend.md): implement
   `QueueBackend` for your own store.
 
 [Docs](https://rust-toxi.dev/docs/toxi-queue) ·

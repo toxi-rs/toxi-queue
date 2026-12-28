@@ -2,6 +2,7 @@
 name = "toxi-queue"
 version = "4.0.0"
 edition = "2021"
+rust-version = "1.89"
 authors = ["Meshack Bahati Ouma <bahatikylemeshack@gmail.com>"]
 description = "Background job queue with cron scheduling, DLQ, and retry logic for Toxi"
 license = "MIT OR Apache-2.0"
@@ -10,6 +11,17 @@ homepage = "https://rust-toxi.dev"
 documentation = "https://rust-toxi.dev/docs/toxi-queue"
 keywords = ["queue", "jobs", "background", "async", "cron"]
 categories = ["asynchronous", "web-programming"]
+readme = "README.md"
+include = [
+    "/src",
+    "/docs",
+    "/examples",
+    "/tests",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE-MIT",
+    "/LICENSE-APACHE",
+]
 
 [dependencies]
 async-trait = "0.1.89"
@@ -26,3 +38,7 @@ sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio",
 
 [dev-dependencies]
 tokio = { version = "1.48", features = ["macros", "rt-multi-thread"] }
+
+[package.metadata.docs.rs]
+all-features = true
+targets = ["x86_64-unknown-linux-gnu"]
