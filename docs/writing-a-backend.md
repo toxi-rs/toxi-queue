@@ -1,16 +1,12 @@
-# Writing a backend of your own
+# Writing a queue backend
 
-`QueueBackend` is public and `Queue::new` takes an `Arc<dyn QueueBackend>`,
-so a backend that lives outside this crate works exactly as well as the
-three inside it. If you want SQLite, NATS, DynamoDB, a queue on top of your
-own tables, or a mock that fails on command, implement the trait.
+Implement `QueueBackend` to store jobs somewhere else: SQLite, NATS,
+DynamoDB, your own tables, or a mock for tests. Pass it to `Queue::new` as
+an `Arc<dyn QueueBackend>` and everything else, including `Worker`, works
+with it.
 
-This page builds a complete one and then runs it.
-
-The example backend keeps everything in a `Vec`, which is deliberately not
-how you would write a fast one. The point is the contract, and a `Vec`
-keeps every method short enough to read in one go. Swap the three vectors
-for whatever your storage really is.
+This page builds a simple backend on top of `Vec`s. It is short to read,
+not fast; swap the vectors for your real storage.
 
 ## The state
 
@@ -35,12 +31,9 @@ pub struct VecBackend {
 }
 ```
 
-Three groups, which is the smallest set that can express the contract:
-waiting, in flight, retired. The sequence number is carried alongside each
-job rather than derived from its position, so a job that goes back after a
-failure returns to the place it left instead of to the back of the queue.
-
-The `Instant` on an in-flight entry is the whole of what `reclaim` needs.
+Jobs are waiting, in flight or dead. The sequence number keeps a retried
+job in its original place. The `Instant` tells `reclaim` how long a job
+has been running.
 
 ## The implementation
 
@@ -199,53 +192,22 @@ impl QueueBackend for VecBackend {
 }
 ```
 
-## The six places it is easy to get wrong
+## Rules to follow
 
-**Count the attempt on handout, in `dequeue`.** Not on failure, and not in
-both. The count is what decides when to give up, so counting it twice
-halves the budget the job asked for, and counting it in `fail` means a job
-that is reclaimed instead of failed never counts at all. All three backends
-in this crate count in `dequeue`, and so does the example above.
-
-**`fail` has to say which of three things it did.** The signature returns
-`Failure`, because the backend holds the attempt count and is therefore the
-only thing that can compare it to the job's limit:
-
-- `Failure::Requeued`: attempts remained, the job is back on the queue.
-- `Failure::DeadLettered`: out of attempts, the job is retired.
-- `Failure::Unknown`: nothing was in flight under that id, nothing moved.
-
-`Queue::fail` moves `dead_letter_count` or `pending_count` on the strength
-of that answer, so a backend that always returns `Requeued` leaves
-`dead_letter_count` at zero however many jobs it retires.
-
-**`reclaim` is required and must not be faked.** There is no default
-implementation on the trait, on purpose. A default returning `Ok(0)` would
-compile, and would mean every job whose worker died is lost without a
-sound, in a backend whose author never had to think about it. If your
-storage genuinely cannot express "handed out and not yet accounted for",
-return a `QueueError::BackendError` saying so rather than `Ok(0)`: a loud
-failure is recoverable and a silent one is not.
-
-Reclaiming must not count an attempt of its own. The attempt the job was
-handed out for is already counted, and the next `dequeue` counts the next
-one, so a job that keeps outliving its workers still walks to the dead
-letter queue instead of cycling forever.
-
-**A dead letter entry has to carry the attempt count and the error.** That
-is the only question anyone asks a dead letter queue. If your storage keeps
-the job and the metadata apart, as Postgres and Redis both do here, read
-the metadata back over the wrapper in `list_dead_letter`, and set the
-status to `JobStatus::DeadLetter`.
-
-**`retry` takes the caller's copy and must not count an attempt.** The
-caller is holding a wrapper it has just modified, typically with an error
-and a new `scheduled_at` for the backoff, and that copy is the one that
-should land. Putting the job back without reusing its sequence number sends
-it to the back of its priority band, which is survivable but surprising.
-
-**`clear` leaves the dead letter queue alone.** All three backends here do,
-and a `Queue` built on yours should behave the same.
+- **Count the attempt in `dequeue`**, when the job is handed out. Not in
+  `fail`, and not in both.
+- **`fail` returns what it did**: `Failure::Requeued` if attempts remain,
+  `Failure::DeadLettered` if not, `Failure::Unknown` if no job with that id
+  was in flight. `Queue` uses this to update its statistics.
+- **Implement `reclaim` for real.** It has no default. If your storage
+  cannot track running jobs, return `QueueError::BackendError` rather than
+  `Ok(0)`, or jobs from crashed workers are lost. Reclaiming does not add
+  an attempt.
+- **Dead letter entries keep the error and attempt count**, and
+  `list_dead_letter` returns them with status `JobStatus::DeadLetter`.
+- **`retry` stores the caller's copy** (it carries the error and new
+  `scheduled_at`) and does not add an attempt.
+- **`clear` leaves the dead letter queue alone.**
 
 ## Running it
 
@@ -373,7 +335,7 @@ impl Job for Doomed {
     async fn perform(&self) -> JobResult {
         Err(QueueError::JobFailed("nope".into()))
     }
-    // Two runs in total: handed out as attempt 1, then as attempt 2.
+    // Two runs in total.
     fn max_retries(&self) -> u32 { 2 }
     fn backoff(&self, _attempt: u32) -> Duration { Duration::ZERO }
     fn name() -> &'static str { "doomed" }
@@ -395,12 +357,12 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     assert_eq!(queue.fail(&job.id, "second".into()).await?, Failure::DeadLettered);
     assert_eq!(queue.fail(&job.id, "again".into()).await?, Failure::Unknown);
 
-    // The stats moved, because fail said which way.
+    // The stats follow what fail reported.
     let stats = queue.get_stats().await;
     assert_eq!(stats.dead_letter_count, 1);
     assert_eq!(stats.total_failed, 2);
 
-    // And the dead letter entry can answer the one question.
+    // The dead letter entry keeps the error and attempt count.
     let dead = queue.list_dead_letter().await?;
     assert_eq!(dead.len(), 1);
     assert_eq!(dead[0].error.as_deref(), Some("second"));
@@ -430,23 +392,14 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
 
     let dead = queue.list_dead_letter().await?;
     assert_eq!(dead.len(), 1, "it ran out of attempts and was retired");
-    // The Display of whatever perform returned, so JobFailed prefixes it.
+    // The error is the Display of what perform returned.
     assert_eq!(dead[0].error.as_deref(), Some("Job failed: nope"));
     Ok(())
 }
 ```
 
-## Checking it against the contract
+## Testing it
 
-The assertions above cover the shape of it. For the rest, the contract
-tests in `tests/battletest/contract.rs` are written against
-`&dyn QueueBackend` and are the real specification: enqueue and dequeue,
-completion, attempt counting across redeliveries, priority ordering, FIFO
-within a priority, scheduled release, dead lettering with the count and the
-error, retry out of the dead letter queue, clear, and two concurrent
-workers never being handed the same job.
-
-Copy that file into your own crate, point the fixture at your backend, and
-you have the same bar the three in here are held to. The last of those
-tests is the one worth running hardest: if two workers can be handed the
-same job, every job in your queue can run twice.
+The example above checks the main paths. Also test that two workers
+polling at the same time are never handed the same job; if they can be,
+every job may run twice.

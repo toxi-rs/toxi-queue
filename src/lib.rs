@@ -1,25 +1,20 @@
-//! # Toxi Queue
+//! # toxi-queue
 //!
-//! Background jobs: define a serialisable type, put it on a queue, and a
-//! worker somewhere else pulls it off and runs it. Failures are retried on
-//! the job's own backoff and retired to a dead letter queue when the
-//! attempts run out.
-//!
-//! The [README] is the tutorial. This page is the map.
-//!
-//! [README]: https://github.com/toxi-rs/toxi-queue/blob/main/README.md
+//! Background jobs: define a serializable type, put it on a queue, and a
+//! worker runs it. Failed jobs are retried with backoff and moved to a dead
+//! letter queue when they run out of attempts.
 //!
 //! ## The pieces
 //!
 //! | Type | What it is |
 //! |------|------------|
 //! | [`Job`] | The trait your type implements. [`Job::perform`] is the work. |
-//! | [`job::JobWrapper`] | What is actually stored: a name, a JSON payload, and the bookkeeping. |
-//! | [`Queue`] | The front door. Wraps a backend and counts [`QueueStats`]. |
-//! | [`QueueBackend`] | Where jobs live. Implement it to add your own. |
-//! | [`Worker`] | Polls, dispatches through a [`JobRegistry`], accounts for the result. |
-//! | [`WorkerHandle`] | What [`Worker::spawn`] returns, and how you stop it. |
-//! | [`Failure`] | What a backend did with a job it was told had failed. |
+//! | [`job::JobWrapper`] | A queued job: its name, JSON payload, attempts and schedule. |
+//! | [`Queue`] | Enqueue, dequeue and inspect jobs. Wraps a backend. |
+//! | [`QueueBackend`] | Where jobs are stored. Implement it to add your own. |
+//! | [`Worker`] | Runs jobs from a queue, using a [`JobRegistry`] of job types. |
+//! | [`WorkerHandle`] | Returned by [`Worker::spawn`]; use it to stop the worker. |
+//! | [`Failure`] | What happened to a job reported as failed. |
 //!
 //! ## Backends
 //!
@@ -27,12 +22,7 @@
 //! |---------|--------|--------------------|--------------------------|
 //! | [`MemoryBackend`] | [`memory`] | No | No |
 //! | [`PostgresBackend`] | [`postgres`] | Yes | Yes |
-//! | [`RedisBackend`] | [`redis`] | Redis durability | Yes |
-//!
-//! All three pass one set of contract tests. See [docs/backends.md] for
-//! what each stores and where an in-flight job lives in it.
-//!
-//! [docs/backends.md]: https://github.com/toxi-rs/toxi-queue/blob/main/docs/backends.md
+//! | [`RedisBackend`] | [`redis`] | Yes | Yes |
 //!
 //! ## A whole program
 //!
@@ -50,11 +40,11 @@
 //! #[async_trait::async_trait]
 //! impl Job for SendEmail {
 //!     async fn perform(&self) -> JobResult {
-//!         // ... actually send it
+//!         // send it
 //!         Ok(())
 //!     }
 //!
-//!     // Pin the name, so moving the type does not strand queued jobs.
+//!     // A fixed name keeps queued jobs valid if the type moves.
 //!     fn name() -> &'static str {
 //!         "send_email"
 //!     }
@@ -79,14 +69,8 @@
 //! # }
 //! ```
 //!
-//! ## Where to read next
-//!
-//! - [`job`] for the `Job` trait, the defaults, and why [`Job::name`] is an
-//!   associated function.
-//! - [`worker`] for dispatch, panic isolation, concurrency and shutdown.
-//! - [`queue`] for the [`QueueBackend`] contract, including [`Failure`] and
-//!   why [`QueueBackend::reclaim`] has no default.
-//! - [`stats`] for what each gauge counts and which call moves it.
+//! The README and the `docs/` pages cover scheduling, running in
+//! production, the backends and writing your own.
 
 /// Job types and traits.
 pub mod job;
@@ -145,8 +129,7 @@ pub enum QueueError {
 /// Queue result type alias
 pub type Result<T> = std::result::Result<T, QueueError>;
 
-/// The README and the pages under `docs/` are compiled by `cargo test --doc`,
-/// so an example that stops compiling fails the build rather than the reader.
+// README and docs/ examples run as doctests.
 #[cfg(doctest)]
 mod prose {
     #[doc = include_str!("../README.md")]

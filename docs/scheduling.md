@@ -1,16 +1,12 @@
 # Scheduled and recurring jobs
 
-Two ways to put a job in the future: once, with a delay, or over and over,
-on a cron expression. Both are fields on the `JobWrapper`, and all three
-backends honour them.
+Run a job once after a delay, or repeatedly on a cron expression. All
+backends support both.
 
-See the [README](../README.md) for priority, which decides the order among
-the jobs that are already due.
+## Delayed jobs
 
-## Scheduled jobs
-
-`JobWrapper::with_delay` sets `scheduled_at` to a point in the future. The
-job is invisible to `dequeue` until then, whatever its priority:
+`JobWrapper::with_delay` holds the job back until the delay passes,
+whatever its priority:
 
 ```rust
 # use serde::{Deserialize, Serialize};
@@ -33,13 +29,12 @@ assert!(queue.dequeue().await?.is_none(), "not for another hour");
 # }
 ```
 
-The resolution is one second, since `scheduled_at` is a unix second.
+Delays are in whole seconds.
 
 ## Recurring jobs
 
-`JobWrapper::with_cron` takes an expression and sets the first release time
-from it. When the worker completes a job that carries one, it books the next
-run from the same expression and enqueues it:
+`JobWrapper::with_cron` schedules the first run from the expression. Each
+time a worker completes the job, the next run is queued:
 
 ```rust
 # use serde::{Deserialize, Serialize};
@@ -60,22 +55,15 @@ queue.enqueue(nightly).await?;
 # }
 ```
 
-The expression has six fields, not the five of crontab: second, minute,
-hour, day of month, month, day of week, with an optional seventh for the
-year. `"0 0 * * * *"` is hourly on the hour, `"* * * * * *"` is every
-second. Times are UTC.
+The expression has six fields, unlike crontab's five: second, minute,
+hour, day of month, month, day of week, plus an optional year.
+`"0 0 * * * *"` is hourly on the hour. Times are UTC.
 
-Two things to know about it.
+The next run is queued only when `perform` succeeds. If a run fails, it is
+retried as usual; if it ends in the dead letter queue, the series stops.
 
-A recurring job only recurs if a worker completes it. The next run is booked
-by the worker when `perform` returns `Ok`, so a job that fails does not
-reschedule: it retries, and if it exhausts its attempts it dead letters and
-the series stops. There is no separate scheduler process keeping the
-sequence alive.
-
-An expression that will not parse is a `QueueError::InvalidCron` from
-`with_cron`, naming the expression and what the parser made of it, so a
-typo from a configuration file is caught where it is given:
+An expression that does not parse returns `QueueError::InvalidCron` from
+`with_cron`:
 
 ```rust
 # use serde::{Deserialize, Serialize};
@@ -85,14 +73,11 @@ typo from a configuration file is caught where it is given:
 #     async fn perform(&self) -> JobResult { Ok(()) }
 # }
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
-// Five fields, the crontab habit. This one needs six.
+// Five fields. Six are needed.
 let err = JobWrapper::new(&Nightly)?.with_cron("30 2 * * *".to_string());
 assert!(matches!(err, Err(QueueError::InvalidCron(_, _))));
 # Ok(())
 # }
 ```
 
-An expression that parses but has no occurrence left in it is a different
-case and not an error. `scheduled_at` is left unset, so the job runs at
-once, and when it completes the worker finds no next run, logs that the job
-stops here, and does not enqueue anything further.
+An expression with no future occurrence runs the job once, then stops.
