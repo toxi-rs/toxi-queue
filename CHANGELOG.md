@@ -32,12 +32,15 @@ which remains the full documentation hub.
 ### Changed
 
 - **Breaking:** `JobWrapper::with_cron` returns `Result<Self>`; an invalid expression is `QueueError::InvalidCron`.
-- **Breaking:** `QueueBackend::fail` returns `Failure` (`Requeued`, `DeadLettered` or `Unknown`).
-- **Breaking:** `QueueBackend::reclaim` is required.
-- **Breaking:** `Job::name` is an associated function, `fn name() -> &'static str`.
+- **Breaking:** `QueueBackend::fail` returns `Failure` (`Requeued`, `DeadLettered` or `Unknown`). A backend outside this crate reports where the job went.
+- **Breaking:** `QueueBackend::reclaim` is required. A backend outside this crate implements it (return `Ok(0)` yourself if it truly cannot hand jobs back).
+- **Breaking:** `Job::name` is an associated function, `fn name() -> &'static str`. An override drops the `&self`.
+- **Breaking:** register every job type on the worker with `Worker::register::<J>()`, or its jobs fail as unregistered.
+- `Worker` hands a job that has been running for 15 minutes to another worker. If your jobs run longer, raise it with `reclaim_after` or turn it off with `no_reclaim`.
 - **Breaking:** the Redis backend uses a new key layout. Drain 3.x Redis queues before upgrading.
 - `MemoryBackend` lives in `toxi_queue::memory` and is still re-exported at the crate root.
 - sqlx is built with rustls (ring) and no default features.
+- The minimum supported Rust version is now 1.89.
 
 ## 3.1.1 - 2026-09-28
 
