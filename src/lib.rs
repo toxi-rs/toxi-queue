@@ -72,7 +72,6 @@
 //! The README and the `docs/` pages cover scheduling, running in
 //! production, the backends and writing your own.
 
-/// Job types and traits.
 pub mod job;
 /// Queue backends and the Queue type
 pub mod queue;
@@ -80,14 +79,12 @@ pub mod queue;
 pub mod memory;
 /// Worker for processing jobs
 pub mod worker;
-/// Queue statistics
 pub mod stats;
 
 /// Re-export of [`Job`], [`JobStatus`], [`JobResult`]
 pub use job::{Job, JobStatus, JobResult};
 /// Re-export of [`Queue`], [`QueueBackend`], [`Failure`], [`MemoryBackend`]
 pub use queue::{Failure, Queue, QueueBackend, MemoryBackend};
-/// Redis queue backend, behind the `redis` feature
 #[cfg(feature = "redis")]
 pub mod redis;
 /// Re-export of [`RedisBackend`]

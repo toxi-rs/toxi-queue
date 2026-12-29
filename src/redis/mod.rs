@@ -3,7 +3,7 @@
 //! Nine keys derived from the one you name, and every operation that
 //! touches more than one of them is a Lua script, so there is no instant at
 //! which a job is in neither the queue nor the in-flight hash. The layout
-//! and the scripts are described in [`lua`] and in `docs/backends.md`.
+//! and the scripts are described in the `lua` module and in `docs/backends.md`.
 //!
 //! The key you name is a sorted set. A queue left over from before 4.0.0 is
 //! a plain list under that name and the backend will not read it, so drain
