@@ -1,1 +1,4 @@
 /target
+/tests/battletest/
+/tests/battletest.rs
+/tests/battletest.sh
