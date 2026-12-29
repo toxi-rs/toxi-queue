@@ -31,6 +31,8 @@ which remains the full documentation hub.
 
 ### Changed
 
+- **Breaking:** `PostgresBackend` and `RedisBackend` are behind the new `postgres` and `redis` features, both off by default. A default build is `MemoryBackend` only and compiles neither sqlx nor the `redis` crate. Turn on the backend you use, or `queue-postgres` / `queue-redis` on the facade.
+- tokio is taken with only the features the crate uses.
 - **Breaking:** `JobWrapper::with_cron` returns `Result<Self>`; an invalid expression is `QueueError::InvalidCron`.
 - **Breaking:** `QueueBackend::fail` returns `Failure` (`Requeued`, `DeadLettered` or `Unknown`). A backend outside this crate reports where the job went.
 - **Breaking:** `QueueBackend::reclaim` is required. A backend outside this crate implements it (return `Ok(0)` yourself if it truly cannot hand jobs back).

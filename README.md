@@ -3,7 +3,7 @@
 Background jobs for Toxi apps. Define a job as a serializable Rust type,
 put it on a queue, and a worker runs it. Failed jobs are retried with
 backoff and end up in a dead letter queue when they run out of attempts.
-Backends: in-memory, PostgreSQL and Redis.
+Backends: in-memory, and PostgreSQL and Redis behind features.
 
 ## Install
 
@@ -18,7 +18,19 @@ Or through the facade:
 toxi = { version = "4", features = ["queue"] }
 ```
 
-No feature flags. All three backends are always available.
+## Features
+
+| Feature | Default | What it adds |
+|---|---|---|
+| `postgres` | off | `PostgresBackend`, and sqlx with its Postgres driver |
+| `redis` | off | `RedisBackend`, and the `redis` crate |
+
+`MemoryBackend` is always there. For the others:
+
+```toml
+toxi-queue = { version = "4", features = ["postgres"] }
+# or through the facade: features = ["queue-postgres"] or ["queue-redis"]
+```
 
 ## Quick start
 
@@ -267,6 +279,9 @@ A recurring job schedules its next run when a worker completes it. Times
 are UTC. See [docs/scheduling.md](https://github.com/toxi-rs/toxi-queue/blob/main/docs/scheduling.md).
 
 ## Backends
+
+`RedisBackend` needs the `redis` feature and `PostgresBackend` the
+`postgres` feature.
 
 ```rust,no_run
 use std::sync::Arc;

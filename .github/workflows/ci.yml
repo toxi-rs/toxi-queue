@@ -41,9 +41,13 @@ jobs:
           channel: stable
       - name: Check all targets
         run: cargo check --all-targets
+      - name: Check all targets with every backend
+        run: cargo check --all-targets --features postgres,redis
       - name: Run tests
         env:
           TOXI_QUEUE_TEST_DATABASE_URL: postgres://toxi:toxi@127.0.0.1:5432/toxiqueue
           TOXI_QUEUE_TEST_REDIS_URL: redis://127.0.0.1:6379
           TOXI_QUEUE_TEST_REDIS_DISRUPT_URL: redis://127.0.0.1:6380
-        run: cargo test --all-targets
+        run: cargo test --all-targets --features postgres,redis
+      - name: Run the doc tests, README and backend docs included
+        run: cargo test --doc --features postgres,redis

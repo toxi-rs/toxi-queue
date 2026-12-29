@@ -44,8 +44,8 @@ pub enum Failure {
 /// Where jobs actually live.
 ///
 /// Implemented here by [`MemoryBackend`](crate::MemoryBackend),
-/// [`PostgresBackend`](crate::PostgresBackend) and
-/// [`RedisBackend`](crate::RedisBackend), and meant to be implemented
+/// `PostgresBackend` and `RedisBackend` (behind the `postgres` and `redis`
+/// features), and meant to be implemented
 /// outside this crate too: [`Queue::new`] takes an `Arc<dyn QueueBackend>`
 /// and has no idea where it came from.
 ///

@@ -21,8 +21,8 @@
 //! | Backend | Module | Survives a restart | Shared between processes |
 //! |---------|--------|--------------------|--------------------------|
 //! | [`MemoryBackend`] | [`memory`] | No | No |
-//! | [`PostgresBackend`] | [`postgres`] | Yes | Yes |
-//! | [`RedisBackend`] | [`redis`] | Yes | Yes |
+//! | `PostgresBackend` (feature `postgres`) | `postgres` | Yes | Yes |
+//! | `RedisBackend` (feature `redis`) | `redis` | Yes | Yes |
 //!
 //! ## A whole program
 //!
@@ -87,13 +87,17 @@ pub mod stats;
 pub use job::{Job, JobStatus, JobResult};
 /// Re-export of [`Queue`], [`QueueBackend`], [`Failure`], [`MemoryBackend`]
 pub use queue::{Failure, Queue, QueueBackend, MemoryBackend};
-/// Redis queue backend
+/// Redis queue backend, behind the `redis` feature
+#[cfg(feature = "redis")]
 pub mod redis;
 /// Re-export of [`RedisBackend`]
+#[cfg(feature = "redis")]
 pub use crate::redis::RedisBackend;
-/// PostgreSQL queue backend
+/// PostgreSQL queue backend, behind the `postgres` feature
+#[cfg(feature = "postgres")]
 pub mod postgres;
 /// Re-export of [`PostgresBackend`]
+#[cfg(feature = "postgres")]
 pub use crate::postgres::PostgresBackend;
 /// Re-export of [`Worker`], [`JobRegistry`], [`WorkerHandle`]
 pub use worker::{JobRegistry, Worker, WorkerHandle};
@@ -132,9 +136,12 @@ pub type Result<T> = std::result::Result<T, QueueError>;
 // README and docs/ examples run as doctests.
 #[cfg(doctest)]
 mod prose {
+    // both show the persistent backends
+    #[cfg(all(feature = "postgres", feature = "redis"))]
     #[doc = include_str!("../README.md")]
     pub struct Readme;
 
+    #[cfg(all(feature = "postgres", feature = "redis"))]
     #[doc = include_str!("../docs/backends.md")]
     pub struct Backends;
 
