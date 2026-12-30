@@ -6,6 +6,8 @@ which remains the full documentation hub.
 
 ## 4.0.0 - 2026-12-18
 
+Workers run jobs end to end: decode, perform, retry with backoff and dead letter.
+
 ### Fixed
 
 - `Worker` runs jobs: it decodes the payload, calls `perform` through a `JobRegistry`, and completes, retries or dead letters the job based on the result.
