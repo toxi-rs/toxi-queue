@@ -6,7 +6,8 @@
 //! 1. [`Queue::dequeue`]. Nothing waiting, sleep for the poll interval.
 //! 2. Look the job's name up in the registry.
 //! 3. On a task of its own: decode the payload, read the job's
-//!    [`Job::backoff`] for this attempt, call [`Job::perform`].
+//!    [`Job::backoff`] for this attempt, call [`Job::perform_with`] (which
+//!    calls [`Job::perform`] unless the job overrides it).
 //! 4. Complete it, put it back with that backoff, or retire it.
 //!
 //! Steps 2 and 3 can both fail before `perform` is reached, and both count
@@ -34,12 +35,15 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
 
+use crate::context::StateMap;
 use crate::job::{Job, JobStatus, JobWrapper};
 use crate::queue::Queue;
 
 mod registry;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod context_tests;
 
 pub use registry::JobRegistry;
 use registry::Ran;
@@ -98,6 +102,7 @@ pub struct Worker {
     worker_count: usize,
     poll_interval: Duration,
     reclaim_after: Option<Duration>,
+    state: StateMap,
 }
 
 impl Worker {
@@ -109,7 +114,20 @@ impl Worker {
             worker_count: 4,
             poll_interval: Duration::from_secs(1),
             reclaim_after: Some(DEFAULT_RECLAIM_AFTER),
+            state: StateMap::new(),
         }
+    }
+
+    /// Share a value with every job this worker runs, read back by type
+    /// with [`JobContext::get`](crate::JobContext::get) in [`Job::perform_with`].
+    ///
+    /// One value per type: a second call with the same type replaces the
+    /// first. Wrap anything that is not cheap to share in an `Arc`, and
+    /// ask for the same type you passed (`Arc<AppState>` here means
+    /// `ctx.get::<Arc<AppState>>()` there).
+    pub fn state<T: Send + Sync + 'static>(mut self, value: T) -> Self {
+        self.state.insert(std::any::TypeId::of::<T>(), Arc::new(value));
+        self
     }
 
     /// Teach the worker one job type.
@@ -187,6 +205,7 @@ impl Worker {
 
     fn tasks(self, stop: Arc<Stop>) -> Vec<JoinHandle<()>> {
         let registry = Arc::new(self.registry);
+        let state = Arc::new(self.state);
         if self.worker_count > 0 && registry.is_empty() {
             log::warn!(
                 "Worker has no job types registered, so everything it dequeues will fail. \
@@ -219,12 +238,13 @@ impl Worker {
         for i in 0..self.worker_count {
             let queue = self.queue.clone();
             let registry = registry.clone();
+            let state = state.clone();
             let poll_interval = self.poll_interval;
             let stop = stop.clone();
             tasks.push(tokio::spawn(async move {
                 while !stop.stopped() {
                     match queue.dequeue().await {
-                        Ok(Some(job)) => run_one(&queue, &registry, job).await,
+                        Ok(Some(job)) => run_one(&queue, &registry, &state, job).await,
                         Ok(None) => stop.nap(poll_interval).await,
                         Err(e) => {
                             log::warn!("Worker {}: error dequeuing job: {}", i, e);
@@ -265,8 +285,8 @@ impl WorkerHandle {
 }
 
 /// Run one job, then account for what it did.
-async fn run_one(queue: &Queue, registry: &JobRegistry, job: JobWrapper) {
-    match registry.run(&job).await {
+async fn run_one(queue: &Queue, registry: &JobRegistry, state: &Arc<StateMap>, job: JobWrapper) {
+    match registry.run(&job, state).await {
         Ran::Done => finish(queue, job).await,
         Ran::Failed { error, backoff } => settle(queue, job, error, backoff).await,
     }
@@ -277,11 +297,14 @@ async fn finish(queue: &Queue, job: JobWrapper) {
         log::warn!("Could not mark job {} complete: {}", job.id, e);
         return;
     }
+    book_next_run(queue, job).await;
+}
+
+/// Enqueue the next run of a recurring job. A no-op for a one-off.
+async fn book_next_run(queue: &Queue, job: JobWrapper) {
     if job.cron_schedule.is_none() {
         return;
     }
-
-    // A recurring job that is completed and nothing else runs exactly once.
     let mut next = job;
     next.reschedule();
     match next.scheduled_at {
@@ -311,8 +334,19 @@ async fn settle(queue: &Queue, mut job: JobWrapper, error: String, backoff: Opti
             job.attempts,
             job.max_retries
         );
+        // the dead letter queue keeps this run; the series goes on as a
+        // fresh job with its own id
+        let next = job.cron_schedule.is_some().then(|| {
+            let mut next = job.clone();
+            next.id = uuid::Uuid::new_v4().to_string();
+            next.error = None;
+            next
+        });
         if let Err(e) = queue.move_to_dead_letter(job).await {
             log::warn!("Could not move the job to the dead letter queue: {}", e);
+        }
+        if let Some(next) = next {
+            book_next_run(queue, next).await;
         }
         return;
     }

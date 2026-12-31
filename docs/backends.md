@@ -60,6 +60,60 @@ SQL as written, so use a fixed name, never user input.
 `clear()` deletes from `jobs` and leaves `jobs_dlq` alone. Pool size is up
 to you; each worker task uses one connection per poll.
 
+## OutboxBackend
+
+Works through a table another service writes, such as a transactional
+outbox, instead of a table of its own. Map the columns and register the
+job type the rows decode into:
+
+```rust,no_run
+# use std::sync::Arc;
+# use toxi_queue::{OutboxBackend, OutboxDone, OutboxMapping, Queue};
+# async fn example(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
+let mapping = OutboxMapping::new("billing_outbox", "send_invoice")
+    .id_column("event_id")
+    .payload_column("body")        // JSON decoded into the job
+    .name_column("kind")           // optional: job name per row
+    .on_done(OutboxDone::Mark("sent_at".into()))
+    .max_attempts(5);
+let queue = Queue::new(Arc::new(OutboxBackend::new(pool, mapping).await?));
+# let _ = queue;
+# Ok(())
+# }
+```
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `id_column` | `id` | primary key, any type |
+| `payload_column` | `payload` | JSON or JSONB, decoded into the job |
+| `name_column` | none | job name per row; otherwise the name passed to `new` |
+| `locked_until_column` | `locked_until` | nullable `TIMESTAMPTZ` the backend owns |
+| `attempts_column` | `attempts` | integer run count, or `None` |
+| `error_column` | `last_error` | text, or `None` |
+| `on_done` | `Mark("processed_at")` | set a timestamp, or `OutboxDone::Delete` |
+| `order_by` | the id column | claim order |
+| `lease` | 15 minutes | how long a claim holds |
+
+`locked_until` is usually the one column to add to an existing outbox:
+
+```sql
+ALTER TABLE billing_outbox ADD COLUMN locked_until TIMESTAMPTZ;
+```
+
+It holds the claim (`NOW()` plus the lease), the time of the next retry,
+or `infinity` for a row out of attempts. `list_dead_letter` lists those
+rows and `retry_from_dead_letter` puts one back. A claim that is never
+finished expires after the lease, so set the lease above your slowest job.
+
+To claim rows your own way, pass `claim_query`. It must claim at most one
+row so no other worker takes it, and return `id` (text) and `payload`
+(json), plus `name` and `attempts` if you have them. `$1` is the lease in
+seconds.
+
+`enqueue` and `clear` return an error, since the table belongs to the
+service that writes it. Without an attempts column, a failing row is
+retried until it succeeds.
+
 ## RedisBackend
 
 ```rust,no_run

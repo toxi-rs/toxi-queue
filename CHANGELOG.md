@@ -4,6 +4,18 @@ Per-crate history extracted from the monolith changelog
 ([toxi-rs/toxi-queue](https://github.com/toxi-rs/toxi-queue/blob/main/CHANGELOG.md)),
 which remains the full documentation hub.
 
+## Unreleased
+
+### Added
+
+- `Job::perform_with(&self, &JobContext)`, and `Worker::state` to share a pool, a client or app state with every job. `JobContext::get` and `require` read it back by type; `job_id`, `name` and `attempt` describe the run. Jobs with only `perform` work as before.
+- `OutboxBackend` (feature `postgres`) works through a table another service writes, with `OutboxMapping` for the column names, what to do with a finished row, the claim order and an optional claim query of your own.
+- `JobWrapper::with_interval` runs a job every N seconds. `with_cron("@every 30s")` does the same.
+
+### Changed
+
+- A recurring job whose run ends in the dead letter queue keeps its series: the next occurrence is booked as a new job.
+
 ## 4.0.0 - 2026-12-18
 
 Workers run jobs end to end: decode, perform, retry with backoff and dead letter.

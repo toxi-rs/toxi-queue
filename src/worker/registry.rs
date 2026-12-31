@@ -4,10 +4,12 @@ use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use crate::context::StateMap;
 use crate::job::{Job, JobWrapper};
+use crate::JobContext;
 
 type Running = Pin<Box<dyn Future<Output = Ran> + Send>>;
-type Handler = Arc<dyn Fn(serde_json::Value, u32, Declared) -> Running + Send + Sync>;
+type Handler = Arc<dyn Fn(serde_json::Value, JobContext, Declared) -> Running + Send + Sync>;
 
 /// Where a handler leaves the job's own backoff, filled in as soon as the
 /// payload decodes and before anything is run. It is outside the task the
@@ -76,7 +78,7 @@ impl JobRegistry {
 
     /// Teach the registry one job type, keyed on its [`Job::name`].
     pub fn register<J: Job + 'static>(&mut self) -> &mut Self {
-        let handler: Handler = Arc::new(|payload, attempt, declared: Declared| {
+        let handler: Handler = Arc::new(|payload, ctx: JobContext, declared: Declared| {
             Box::pin(async move {
                 let job: J = match serde_json::from_value(payload) {
                     Ok(job) => job,
@@ -87,8 +89,8 @@ impl JobRegistry {
                         }
                     }
                 };
-                let _ = declared.set(job.backoff(attempt));
-                match job.perform().await {
+                let _ = declared.set(job.backoff(ctx.attempt()));
+                match job.perform_with(&ctx).await {
                     Ok(()) => Ran::Done,
                     Err(e) => Ran::Failed {
                         error: e.to_string(),
@@ -122,7 +124,7 @@ impl JobRegistry {
         self.handlers.is_empty()
     }
 
-    pub(crate) async fn run(&self, job: &JobWrapper) -> Ran {
+    pub(crate) async fn run(&self, job: &JobWrapper, state: &Arc<StateMap>) -> Ran {
         let Some(handler) = self.handlers.get(&job.name).cloned() else {
             return Ran::Failed {
                 error: format!("no job type is registered under {:?}", job.name),
@@ -133,7 +135,8 @@ impl JobRegistry {
         let declared: Declared = Arc::default();
         // On a task of its own, because a job that panics takes down the
         // task it is running on and that must not be the polling loop.
-        let task = tokio::spawn(handler(job.payload.clone(), job.attempts, declared.clone()));
+        let ctx = JobContext::new(state.clone(), job.id.clone(), job.name.clone(), job.attempts);
+        let task = tokio::spawn(handler(job.payload.clone(), ctx, declared.clone()));
         let settled = match task.await {
             Ok(ran) => ran,
             Err(e) if e.is_panic() => Ran::Failed {

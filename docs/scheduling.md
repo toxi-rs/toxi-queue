@@ -1,7 +1,7 @@
 # Scheduled and recurring jobs
 
-Run a job once after a delay, or repeatedly on a cron expression. All
-backends support both.
+Run a job once after a delay, repeatedly on a cron expression, or every N
+seconds. All backends support all three.
 
 ## Delayed jobs
 
@@ -59,8 +59,9 @@ The expression has six fields, unlike crontab's five: second, minute,
 hour, day of month, month, day of week, plus an optional year.
 `"0 0 * * * *"` is hourly on the hour. Times are UTC.
 
-The next run is queued only when `perform` succeeds. If a run fails, it is
-retried as usual; if it ends in the dead letter queue, the series stops.
+The next run is queued when a run succeeds, and also when a run fails for
+good: the failed run goes to the dead letter queue and the series carries
+on with the next occurrence.
 
 An expression that does not parse returns `QueueError::InvalidCron` from
 `with_cron`:
@@ -81,3 +82,33 @@ assert!(matches!(err, Err(QueueError::InvalidCron(_, _))));
 ```
 
 An expression with no future occurrence runs the job once, then stops.
+
+## Every N seconds
+
+`JobWrapper::with_interval` runs a job again and again at a fixed gap. The
+first run is one interval from now; add `.with_delay(Duration::ZERO)` to
+run it at once:
+
+```rust
+# use serde::{Deserialize, Serialize};
+# use std::sync::Arc;
+# use std::time::Duration;
+# use toxi_queue::{job::JobWrapper, Job, JobResult, Queue};
+# #[derive(Serialize, Deserialize)] struct Heartbeat;
+# #[async_trait::async_trait] impl Job for Heartbeat {
+#     async fn perform(&self) -> JobResult { Ok(()) }
+# }
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+let queue = Arc::new(Queue::memory());
+let heartbeat = JobWrapper::new(&Heartbeat)?
+    .with_interval(Duration::from_secs(30))
+    .with_delay(Duration::ZERO);
+queue.enqueue(heartbeat).await?;
+# Ok(())
+# }
+```
+
+The next run is booked the interval after a run finishes, so runs never
+overlap. The interval is in whole seconds. It is stored as `@every 30s`,
+and `with_cron("@every 5m")` does the same (units `s`, `m`, `h`, `d`).

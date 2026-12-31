@@ -21,6 +21,9 @@
 //! `schema`, which is where the concurrency lives.
 
 mod schema;
+mod outbox;
+
+pub use outbox::{OutboxBackend, OutboxDone, OutboxMapping};
 
 use async_trait::async_trait;
 use sqlx::{PgPool, Row};

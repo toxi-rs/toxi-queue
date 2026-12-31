@@ -73,6 +73,9 @@
 //! production, the backends and writing your own.
 
 pub mod job;
+mod context;
+pub use context::JobContext;
+mod every;
 /// Queue backends and the Queue type
 pub mod queue;
 /// In-memory queue backend
@@ -96,6 +99,9 @@ pub mod postgres;
 /// Re-export of [`PostgresBackend`]
 #[cfg(feature = "postgres")]
 pub use crate::postgres::PostgresBackend;
+/// Re-export of the outbox adapter
+#[cfg(feature = "postgres")]
+pub use crate::postgres::{OutboxBackend, OutboxDone, OutboxMapping};
 /// Re-export of [`Worker`], [`JobRegistry`], [`WorkerHandle`]
 pub use worker::{JobRegistry, Worker, WorkerHandle};
 /// Re-export of [`QueueStats`], [`StatsTracker`]

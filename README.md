@@ -82,7 +82,7 @@ You need `serde` and `async-trait` in your own `Cargo.toml` to define jobs.
 
 ## Define a job
 
-Only `perform` is required. The rest have defaults.
+Write `perform` (or `perform_with`, below). The rest have defaults.
 
 ```rust
 use serde::{Deserialize, Serialize};
@@ -136,6 +136,54 @@ impl Job for Resize {
 - Set `name` to a fixed string. The default is the type path, so moving the
   type would leave already queued jobs with a name no worker knows.
 - Backoff is in whole seconds.
+
+## Shared state in a job
+
+A job that needs a database pool, an HTTP client or your app state gets
+it from the worker. Set it with `Worker::state` and write `perform_with`
+instead of `perform`:
+
+```rust
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use toxi_queue::{Job, JobContext, JobResult, Queue, Worker};
+
+struct AppState {
+    from_address: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SendEmail {
+    to: String,
+}
+
+#[async_trait::async_trait]
+impl Job for SendEmail {
+    async fn perform_with(&self, ctx: &JobContext) -> JobResult {
+        let state = ctx.require::<Arc<AppState>>()?;
+        println!("mail from {} to {}", state.from_address, self.to);
+        Ok(())
+    }
+
+    fn name() -> &'static str {
+        "send_email"
+    }
+}
+
+# fn main() {
+let queue = Arc::new(Queue::memory());
+let state = Arc::new(AppState { from_address: "noreply@example.com".into() });
+let worker = Worker::new(queue).register::<SendEmail>().state(state);
+# let _ = worker;
+# }
+```
+
+- Values are looked up by type, so ask for exactly the type you passed:
+  `.state(Arc<AppState>)` is read with `ctx.get::<Arc<AppState>>()`.
+- `require` fails the job with a message naming the missing type; `get`
+  returns an `Option`.
+- `ctx.job_id()`, `ctx.name()` and `ctx.attempt()` describe the run.
+- A job with only `perform` keeps working as before.
 
 ## Run a worker
 

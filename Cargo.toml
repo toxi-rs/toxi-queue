@@ -50,6 +50,14 @@ name = "reclaim_postgres"
 required-features = ["postgres"]
 
 [[test]]
+name = "battletest"
+required-features = ["postgres", "redis"]
+
+[[test]]
+name = "outbox_postgres"
+required-features = ["postgres"]
+
+[[test]]
 name = "reclaim_redis"
 required-features = ["redis"]
 

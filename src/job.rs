@@ -32,7 +32,9 @@ pub type JobResult = Result<()>;
 
 /// A background job: a serialisable type that knows how to do one thing.
 ///
-/// Only [`perform`](Self::perform) is required.
+/// Write [`perform`](Self::perform), or
+/// [`perform_with`](Self::perform_with) when the job needs shared state
+/// such as a database pool (see [`JobContext`](crate::JobContext)).
 ///
 /// ```rust
 /// use serde::{Deserialize, Serialize};
@@ -75,7 +77,26 @@ pub trait Job: Send + Sync + Serialize + for<'de> Deserialize<'de> {
     /// `Ok(())` completes the job. `Err(e)` fails it, and `e.to_string()`
     /// is what lands in `job.error` and in the dead letter queue, so make
     /// it say something. A panic is caught and treated as a failure.
-    async fn perform(&self) -> JobResult;
+    ///
+    /// A job that implements [`perform_with`](Self::perform_with) instead
+    /// can leave this out.
+    async fn perform(&self) -> JobResult {
+        Err(crate::QueueError::JobFailed(format!(
+            "{} implements neither perform nor perform_with",
+            std::any::type_name::<Self>()
+        )))
+    }
+
+    /// Do the work, with the worker's shared state at hand.
+    ///
+    /// This is what the worker calls. The default calls
+    /// [`perform`](Self::perform), so a job that needs no state only
+    /// writes `perform`. Override this one to read values set with
+    /// [`Worker::state`](crate::Worker::state).
+    async fn perform_with(&self, ctx: &crate::JobContext) -> JobResult {
+        let _ = ctx;
+        self.perform().await
+    }
 
     /// How many times the job may run in total. Three by default.
     ///
@@ -248,9 +269,12 @@ impl JobWrapper {
     /// seventh for the year. `"0 0 * * * *"` is hourly on the hour,
     /// `"* * * * * *"` is every second. Times are UTC.
     ///
-    /// The next run is booked by the worker when the job completes, so a
-    /// recurring job only recurs if something completes it: a job that
-    /// fails retries, and if it exhausts its attempts the series stops.
+    /// The worker books the next run when a run completes, and also when a
+    /// run fails for good and goes to the dead letter queue, so one bad
+    /// run does not end the series.
+    ///
+    /// `"@every 30s"` (also `m`, `h`, `d`) is a fixed interval instead of a
+    /// calendar schedule; see [`with_interval`](Self::with_interval).
     ///
     /// An expression that will not parse is a
     /// [`QueueError::InvalidCron`](crate::QueueError::InvalidCron), so a
@@ -263,18 +287,58 @@ impl JobWrapper {
         use cron::Schedule;
         use std::str::FromStr;
 
-        Schedule::from_str(&cron_expr)
-            .map_err(|e| crate::QueueError::InvalidCron(cron_expr.clone(), e.to_string()))?;
+        if crate::every::is_every(&cron_expr) {
+            crate::every::parse(&cron_expr)
+                .map_err(|e| crate::QueueError::InvalidCron(cron_expr.clone(), e))?;
+        } else {
+            Schedule::from_str(&cron_expr)
+                .map_err(|e| crate::QueueError::InvalidCron(cron_expr.clone(), e.to_string()))?;
+        }
 
         self.scheduled_at = Self::next_cron_run(&cron_expr);
         self.cron_schedule = Some(cron_expr);
         Ok(self)
     }
 
+    /// Run the job again and again, `interval` apart, starting one
+    /// interval from now.
+    ///
+    /// The next run is booked `interval` after the previous one finishes,
+    /// so runs never overlap. Whole seconds; anything under one second is
+    /// one second. Stored as `"@every 30s"` in `cron_schedule`, so it works
+    /// on every backend. Add `.with_delay(Duration::ZERO)` to run the first
+    /// time at once.
+    ///
+    /// ```rust
+    /// # use serde::{Deserialize, Serialize};
+    /// # use std::time::Duration;
+    /// # use toxi_queue::{job::JobWrapper, Job, JobResult};
+    /// # #[derive(Serialize, Deserialize)] struct Heartbeat;
+    /// # #[async_trait::async_trait] impl Job for Heartbeat {
+    /// #     async fn perform(&self) -> JobResult { Ok(()) }
+    /// # }
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let job = JobWrapper::new(&Heartbeat)?.with_interval(Duration::from_secs(30));
+    /// assert_eq!(job.cron_schedule.as_deref(), Some("@every 30s"));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_interval(mut self, interval: Duration) -> Self {
+        let expr = format!("@every {}s", interval.as_secs().max(1));
+        self.scheduled_at = Self::next_cron_run(&expr);
+        self.cron_schedule = Some(expr);
+        self
+    }
+
     /// Calculate next run time from cron expression
     fn next_cron_run(cron_expr: &str) -> Option<i64> {
         use cron::Schedule;
         use std::str::FromStr;
+
+        if crate::every::is_every(cron_expr) {
+            let secs = crate::every::parse(cron_expr).ok()?;
+            return Some(chrono::Utc::now().timestamp() + secs as i64);
+        }
         
         if let Ok(schedule) = Schedule::from_str(cron_expr) {
             if let Some(next) = schedule.upcoming(chrono::Utc).next() {
